@@ -28,7 +28,9 @@ run() {
   local description="$1" status=0
   shift
   printf -- '--- %s: %s\n' "$arch" "$description"
-  perl -e 'alarm shift; exec @ARGV or exit 127' 300 env "$@" 2>"$out/log" || status=$?
+  # Each run starts with an empty Metal shader cache of its own, never the user's.
+  rm -rf "$out/metal" && mkdir "$out/metal"
+  perl -e 'alarm shift; exec @ARGV or exit 127' 300 env PROBE_METAL_SHADER_CACHE="$out/metal" "$@" 2>"$out/log" || status=$?
   if [[ $status -ne 0 ]]; then
     printf 'FAIL  exit status %s (142 is the time limit); last messages:\n' "$status"
     tail -n 15 "$out/log"
@@ -41,7 +43,7 @@ for arch in arm64 x86_64; do
     || { printf -- '--- %s: skipped\n' "$arch"; continue; }
   ran=1
   probe="$out/probe-$arch"
-  clang++ -std=c++17 -Wall -O1 -arch "$arch" -I "$include" "$repo_root/tests/probe.cpp" -o "$probe"
+  clang++ -std=c++17 -Wall -O1 -arch "$arch" -I "$include" "$repo_root/tests/probe.cpp" -framework CoreFoundation -o "$probe"
 
   run "draws" "$probe" "$dylib" draw
   run "draws, API validation" MTL_DEBUG_LAYER=1 "$probe" "$dylib" draw
@@ -53,6 +55,11 @@ for arch in arm64 x86_64; do
   run "read a cache" "$probe" "$dylib" read "$out/lz4"
   run "read a cache that is not compressed" "$probe" "$dylib" read "$out/plain"
   run "read a compressed cache, compression off" MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM=0 "$probe" "$dylib" read "$out/lz4"
+  run "compile stored shaders on first use" "$probe" "$dylib" defer "$out/lz4"
+  run "read a cache saved before use" "$probe" "$dylib" read "$out/lz4.saved"
+  run "read a cache merged before use" "$probe" "$dylib" read "$out/lz4.merged"
+  run "destroy a cache read and never used" MallocPreScribble=1 MallocScribble=1 "$probe" "$dylib" destroy "$out/lz4"
+  run "a stored shader that fails to compile" MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM=0 "$probe" "$dylib" fail
 done
 
 if [[ $ran -eq 0 ]]; then printf 'FAIL  no architecture could run\n'; failed=1; fi

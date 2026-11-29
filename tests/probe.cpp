@@ -1,11 +1,14 @@
 // Before-and-after probe of the patches that a small program can observe. Loads a libMoltenVK.dylib directly.
-// usage: probe <dylib> draw | off | null | write <cache file> | read <cache file>
+// usage: probe <dylib> draw | off | null | write <cache file> | read <cache file> | defer <cache file> | fail | destroy <cache file>
+// PROBE_METAL_SHADER_CACHE selects the directory of Metal's shader cache, which must exist.
 // Prints PASS or FAIL per check; the exit code is 0 only if every check passed. See run.sh.
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +17,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using std::string;
@@ -26,7 +30,8 @@ using std::vector;
 	X(vkEndCommandBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCreateRenderPass) X(vkCreateFramebuffer) \
 	X(vkCmdBeginRenderPass) X(vkCmdNextSubpass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw) \
 	X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdBindVertexBuffers) \
-	X(vkCmdBindIndexBuffer) X(vkCmdCopyImageToBuffer) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkCreateDebugUtilsMessengerEXT)
+	X(vkCmdBindIndexBuffer) X(vkCmdCopyImageToBuffer) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkMergePipelineCaches) X(vkDestroyPipelineCache) X(vkDestroyDevice) \
+	X(vkCreateDebugUtilsMessengerEXT)
 #define DECLARE(name) static PFN_##name name;
 FUNCTIONS(DECLARE)
 
@@ -38,6 +43,19 @@ static VkCommandPool commandPool;
 static VkPipelineLayout layout;
 static VkPhysicalDeviceMemoryProperties memoryProperties;
 static int failures, retries;	// retries: warnings that a pipeline is compiled again
+
+// The start of MoltenVK's MVKPerformanceStatistics, which vkGetPerformanceStatisticsMVK copies as far as asked.
+struct Tracker { uint32_t count; double latest, previous, average, minimum, maximum; };
+struct Stats { Tracker hashShaderCode, spirvToMSL, mslCompile; };
+static VkResult (*getStats)(VkDevice, Stats*, size_t*);
+static Stats stats() {
+	Stats s = {};
+	size_t n = sizeof(s);
+	getStats(device, &s, &n);
+	return s;
+}
+static uint32_t compiles() { return stats().mslCompile.count; }		// MSL compiled into a MTLLibrary
+static uint32_t conversions() { return stats().spirvToMSL.count; }	// SPIR-V converted to MSL
 
 static void check(const string& name, bool ok) {
 	printf("%s  %s\n", ok ? "PASS" : "FAIL", name.c_str());
@@ -250,6 +268,7 @@ struct Options {
 	VkPipelineCache cache = VK_NULL_HANDLE;
 	VkPipelineCreateFlags flags = 0;
 	std::map<string, VkShaderModule>* modules = nullptr;	// Modules to share
+	VkPipelineCreationFeedbackCreateInfo* feedback = nullptr;
 };
 
 static VkResult createPipeline(const Options& o, VkPipeline* pipeline) {
@@ -306,6 +325,10 @@ static VkResult createPipeline(const Options& o, VkPipeline* pipeline) {
 	rendering.pColorAttachmentFormats = o.formats.data();
 	VkGraphicsPipelineCreateInfo info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
 	info.pNext = o.renderPass ? nullptr : &rendering;
+	if (o.feedback) {
+		o.feedback->pNext = info.pNext;
+		info.pNext = o.feedback;
+	}
 	info.flags = o.flags;
 	info.stageCount = uint32_t(stages.size());
 	info.pStages = stages.data();
@@ -871,6 +894,22 @@ static vector<Case> cacheCases() {
 	return result;
 }
 
+static vector<uint8_t> readFile(const string& path) {
+	vector<uint8_t> data;
+	if (FILE* file = fopen(path.c_str(), "rb")) {
+		for (int c; (c = fgetc(file)) != EOF; ) { data.push_back(uint8_t(c)); }
+		fclose(file);
+	}
+	return data;
+}
+
+static bool writeFile(const string& path, const vector<uint8_t>& data) {
+	FILE* file = fopen(path.c_str(), "wb");
+	bool written = file && fwrite(data.data(), 1, data.size(), file) == data.size();
+	if (file) { fclose(file); }
+	return written;
+}
+
 static void checkCacheWrite(const char* path) {
 	const char* algorithm = getenv("MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM");
 	bool compressed = !algorithm || atoi(algorithm) != 0;
@@ -898,27 +937,22 @@ static void checkCacheWrite(const char* path) {
 		check("cache data is not compressed, and holds the shaders of the valid pipelines unchanged and more",
 			  !valid.empty() && all.size() > valid.size() && std::includes(all.begin(), all.end(), valid.begin(), valid.end()));
 	}
-	FILE* file = fopen(path, "wb");
-	bool written = file && fwrite(data.data(), 1, data.size(), file) == data.size();
-	if (file) { fclose(file); }
-	check("cache written", written);
+	check("cache written", writeFile(path, data));
 }
 
 static void checkCacheRead(const char* path) {
-	vector<uint8_t> data;
-	if (FILE* file = fopen(path, "rb")) {
-		for (int c; (c = fgetc(file)) != EOF; ) { data.push_back(uint8_t(c)); }
-		fclose(file);
-	}
+	vector<uint8_t> data = readFile(path);
 	VkPipelineCache cache = createCache(data);
 	VkPipeline pipeline;
+	uint32_t converted = conversions();
 	for (auto c : cacheCases()) {
-		// Fails if a shader is not in the cache.
+		// Stored shaders compile on first use, so FAIL_ON_PIPELINE_COMPILE_REQUIRED would fail here; a shader that is
+		// not in the cache is converted, which the check below catches.
 		c.options.cache = c.reference.cache = cache;
-		c.options.flags = c.reference.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 		c.name += ", from the cache";
 		checkCase(c, false);
 	}
+	check("no shader converted, all came from the cache", conversions() == converted);
 	check("cache data has the same size", cacheData(cache).size() == data.size());
 	Options other;
 	other.vs = colorVS;
@@ -927,6 +961,146 @@ static void checkCacheRead(const char* path) {
 	other.cache = cache;
 	other.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 	check("a shader that is not in the cache is not found", createPipeline(other, &pipeline) == VK_PIPELINE_COMPILE_REQUIRED);
+}
+
+// Stored shaders compile on first use, once. Writes the data of a cache read and not used, and of a cache that such a
+// cache was merged into, to <path>.saved and <path>.merged, for "read" in another process.
+static void checkDeferredCompile(const char* path) {
+	vector<uint8_t> data = readFile(path);
+	Options o = cacheCases()[0].reference;
+	std::map<string, VkShaderModule> modules;
+	modules[o.vs] = shader(o.vs);
+	modules[o.fs] = shader(o.fs);
+	o.modules = &modules;
+	VkPipeline pipeline, uncached;
+	createPipeline(o, &uncached);
+
+	// Creation feedback for the pipeline and its two stages.
+	VkPipelineCreationFeedback pipelineFB, stageFB[2];
+	VkPipelineCreationFeedbackCreateInfo feedback = {VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
+	feedback.pPipelineCreationFeedback = &pipelineFB;
+	feedback.pipelineStageCreationFeedbackCount = 2;
+	feedback.pPipelineStageCreationFeedbacks = stageFB;
+	o.feedback = &feedback;
+	const VkPipelineCreationFeedbackFlags valid = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT,
+		hit = VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+	auto stagesHave = [&](VkPipelineCreationFeedbackFlags flags, VkPipelineCreationFeedbackFlags mask) {
+		printf("      feedback: pipeline %#x, stages %#x %#x\n", pipelineFB.flags, stageFB[0].flags, stageFB[1].flags);
+		return (stageFB[0].flags & mask) == flags && (stageFB[1].flags & mask) == flags;
+	};
+
+	uint32_t compiled = compiles(), converted = conversions();
+	o.cache = createCache(data);
+	printf("      %u compiles while the cache data is read\n", compiles() - compiled);
+	check("reading cache data compiles no shader", o.cache && compiles() == compiled);
+	o.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+	check("a stored shader that is not compiled yet: FAIL_ON_PIPELINE_COMPILE_REQUIRED gives VK_PIPELINE_COMPILE_REQUIRED and compiles nothing",
+		  createPipeline(o, &pipeline) == VK_PIPELINE_COMPILE_REQUIRED && !pipeline && compiles() == compiled);
+	check("and its creation feedback has no bits", pipelineFB.flags == 0 && stagesHave(0, ~0u));
+	o.flags = 0;
+	compiled = compiles();
+	VkResult result = createPipeline(o, &pipeline);
+	uint32_t perPipeline = compiles() - compiled;
+	check("the first pipeline compiles the stored shaders, converts none, and draws as without a cache",
+		  result == VK_SUCCESS && pipeline && perPipeline > 0 && conversions() == converted && render({pipeline}, o) == render({uncached}, o));
+	check("and its creation feedback is valid", (pipelineFB.flags & valid) && stagesHave(valid, valid));
+	compiled = compiles();
+	o.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+	check("once compiled, FAIL_ON_PIPELINE_COMPILE_REQUIRED succeeds", createPipeline(o, &pipeline) == VK_SUCCESS && pipeline && compiles() == compiled);
+	check("with valid creation feedback and cache hits", (pipelineFB.flags & valid) && stagesHave(valid | hit, valid | hit));
+	o.flags = 0;
+	o.feedback = nullptr;
+
+	// A cache whose stored shaders are compiled, merged into another: the copies work and compile at most once there.
+	Options m = o;
+	m.cache = createCache();
+	vkMergePipelineCaches(device, m.cache, 1, &o.cache);
+	result = createPipeline(m, &pipeline);
+	uint32_t mergedCompiles = compiles() - compiled;
+	compiled = compiles();
+	check("a merged copy of a compiled shader works, compiles at most once and converts nothing",
+		  result == VK_SUCCESS && pipeline && mergedCompiles <= perPipeline && createPipeline(m, &pipeline) == VK_SUCCESS &&
+		  compiles() == compiled && conversions() == converted);
+
+	// Threads that create the same pipeline at once from a cache just read.
+	o.cache = createCache(data);
+	compiled = compiles();
+	const int threadCount = 8;
+	std::atomic<int> waiting(threadCount), succeeded(0);
+	vector<std::thread> threads;
+	for (int i = 0; i < threadCount; i++) {
+		threads.emplace_back([&] {
+			VkPipeline p;
+			for (waiting--; waiting > 0; ) {}
+			succeeded += createPipeline(o, &p) == VK_SUCCESS && p;
+		});
+	}
+	for (auto& t : threads) { t.join(); }
+	printf("      %u compiles for one pipeline, %u for %d threads\n", perPipeline, compiles() - compiled, threadCount);
+	check("concurrent pipelines from stored shaders all succeed and compile each shader once",
+		  succeeded == threadCount && compiles() - compiled == perPipeline);
+
+	VkPipelineCache unused = createCache(data), merged = createCache();
+	vector<uint8_t> saved = cacheData(unused);
+	check("a cache read and not used writes data of the same size", saved.size() == data.size());
+	check("merging a cache read and not used succeeds", vkMergePipelineCaches(device, merged, 1, &unused) == VK_SUCCESS);
+	vector<uint8_t> mergedData = cacheData(merged);
+	check("the merged cache writes data of the same size", mergedData.size() == data.size());
+	check("data written", writeFile(string(path) + ".saved", saved) && writeFile(string(path) + ".merged", mergedData));
+}
+
+// A stored shader that fails to compile fails its pipeline once, and the other pipelines of the cache still work. Needs
+// cache data that is not compressed, so that the MSL of one shader can be broken.
+static void checkDeferredCompileFailure() {
+	Options a, b;
+	a.vs = b.vs = colorVS;
+	a.fs = colorFS;
+	b.fs = store('f');
+	a.formats = b.formats = {RGBA8};
+	VkPipeline pipeline, uncached;
+	a.cache = createCache();
+	createPipeline(a, &pipeline);
+	auto shadersOfA = shadersIn(cacheData(a.cache));
+	b.cache = a.cache;
+	createPipeline(b, &pipeline);
+	vector<uint8_t> data = cacheData(a.cache);
+	string text(data.begin(), data.end());
+	int broken = 0;
+	for (auto& msl : shadersIn(data)) {
+		if (shadersOfA.count(msl)) { continue; }
+		size_t at = text.find(msl);
+		data[at + string("#include <metal_stdli").size()] = 'x';	// <metal_stdlix> does not exist
+		broken++;
+	}
+	check("the MSL of pipeline B alone is broken", broken > 0 && broken < int(shadersIn(data).size()));
+
+	createPipeline(a, &uncached);
+	a.cache = b.cache = createCache(data);
+	uint32_t compiled = compiles(), converted = conversions();
+	VkPipelineCreationFeedback pipelineFB, stageFB[2];
+	VkPipelineCreationFeedbackCreateInfo feedback = {VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
+	feedback.pPipelineCreationFeedback = &pipelineFB;
+	feedback.pipelineStageCreationFeedbackCount = 2;
+	feedback.pPipelineStageCreationFeedbacks = stageFB;
+	b.feedback = &feedback;
+	check("a stored shader that fails to compile fails its pipeline", createPipeline(b, &pipeline) != VK_SUCCESS && !pipeline && compiles() > compiled);
+	printf("      feedback: pipeline %#x, stages %#x %#x\n", pipelineFB.flags, stageFB[0].flags, stageFB[1].flags);
+	check("and its creation feedback has no bits for the pipeline and the failed stage", pipelineFB.flags == 0 && stageFB[1].flags == 0);
+	b.feedback = nullptr;
+	compiled = compiles();
+	check("and is not compiled again", createPipeline(b, &pipeline) != VK_SUCCESS && !pipeline && compiles() == compiled && conversions() == converted);
+	check("another pipeline from the same cache still works",
+		  a.cache && createPipeline(a, &pipeline) == VK_SUCCESS && pipeline && conversions() == converted && render({pipeline}, a) == render({uncached}, a));
+}
+
+// Cache data read and never used, then the cache and the device destroyed. run.sh runs this with MallocPreScribble, so
+// that a pointer a library leaves uninitialized is not zero. ponytail: that catches it on x86_64 only; on arm64 the
+// pattern 0xAA... is a tagged Objective-C pointer, which release ignores.
+static void checkDestroyUnused(const char* path) {
+	VkPipelineCache cache = createCache(readFile(path));
+	vkDestroyPipelineCache(device, cache, nullptr);
+	vkDestroyDevice(device, nullptr);
+	check("a cache read and never used, and its device, are destroyed", cache != VK_NULL_HANDLE);
 }
 
 static void checkNullPipelines() {
@@ -962,12 +1136,24 @@ static VkBool32 countRetries(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtil
 }
 
 static bool initVulkan(const char* dylib) {
+	// A Metal shader cache of the test's own, which must be set before Metal creates a device.
+	if (const char* dir = getenv("PROBE_METAL_SHADER_CACHE")) {
+		dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
+		auto setPath = (void (*)(CFStringRef))dlsym(RTLD_DEFAULT, "MTLSetShaderCachePath");
+		if ( !setPath ) { return false; }
+		CFStringRef path = CFStringCreateWithCString(nullptr, dir, kCFStringEncodingUTF8);
+		setPath(path);
+		CFRelease(path);
+	}
+	setenv("MVK_CONFIG_PERFORMANCE_TRACKING", "1", 0);	// For the counters of compiles and conversions
 	void* lib = dlopen(dylib, RTLD_NOW);
 	if ( !lib ) {
 		puts(dlerror());
 		return false;
 	}
 	auto getProc = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+	getStats = (decltype(getStats))dlsym(lib, "vkGetPerformanceStatisticsMVK");
+	if ( !getStats ) { return false; }
 	const char* extension = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
 	VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
 	app.apiVersion = VK_API_VERSION_1_3;
@@ -1031,6 +1217,12 @@ int main(int argc, char** argv) {
 		checkCacheWrite(argv[3]);
 	} else if (mode == "read" && argc > 3) {
 		checkCacheRead(argv[3]);
+	} else if (mode == "defer" && argc > 3) {
+		checkDeferredCompile(argv[3]);
+	} else if (mode == "destroy" && argc > 3) {
+		checkDestroyUnused(argv[3]);
+	} else if (mode == "fail") {
+		checkDeferredCompileFailure();
 	} else {
 		puts("FAIL  unknown mode");
 		return 2;

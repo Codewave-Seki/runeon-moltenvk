@@ -227,3 +227,47 @@ Not verified: any game with these patches; `0110` and `0112` with tessellation; 
 - `0110`: if the buffer slot is taken by a descriptor, the pipeline fails as before. The vertex stage of a tessellation pipeline is a compute kernel and is not covered.
 - `0204`: only attachments with 32-bit components, and scalar or vector outputs that are loaded, stored or accessed by component; not dual-source blending or a build with `MVK_EXCLUDE_SPIRV_TOOLS`. A pipeline with one conflict that is left fails after one more compile.
 - `0112`: a location that the vertex shader writes with another type still fails; so do 16-bit inputs and tessellation pipelines. As with `0204`, the failed compile is repeated on every start, before the corrected one.
+
+<a id="pipeline-cache-compile-on-first-use-20261129"></a>
+## PIPELINE-CACHE-COMPILE-ON-FIRST-USE-20261129
+
+- Base: unchanged, `5189f8de86ec365860f63bf1da736815cfaea5cd`.
+- Patch set: `1.4.2-patched.4`, which keeps every patch of `1.4.2-patched.3` and adds `0205`.
+- Source: none. `0205` is a Runeon fix written for this series; it is not proposed upstream.
+
+### Why
+
+`MVKPipelineCache::readData()` adds every stored shader library with the constructor that decompresses its MSL and compiles it with Metal at once, so `vkCreatePipelineCache()` compiles the whole cache before it returns. [PIPELINE-CACHE-STORED-COMPILE-FAILURE-20261110](#pipeline-cache-stored-compile-failure-20261110) already recorded 224 seconds in that call for a 72 MB cache. Detroit: Become Human passes its saved cache of about 1 GB and 31,051 shader libraries (see [PIPELINE-INTERFACE-AND-CACHE-20261129](#pipeline-interface-and-cache-20261129)) to `vkCreatePipelineCache()` before it opens a window; when Metal's own shader cache does not hold the libraries, the game shows no window for many minutes.
+
+### Evidence
+
+Observed on an Apple M3 Max with macOS 27.0.1, with `tests/run.sh` on the `arm64` slice and, under Rosetta 2, the `x86_64` slice, with the same results. Each probe process uses an empty Metal shader cache directory of its own (`MTLSetShaderCachePath`), and counts MSL compiles and SPIR-V conversions with MoltenVK's performance statistics. The cache data is the probe's own, written by `write`, with 13 shader libraries. This is not a conformance statement.
+
+| Check | `1.4.2-patched.3` | `1.4.2-patched.4` |
+|---|---|---|
+| MSL compiles in `vkCreatePipelineCache()` | 13 | 0 |
+| First pipeline from the cache with `FAIL_ON_PIPELINE_COMPILE_REQUIRED` | Created | `VK_PIPELINE_COMPILE_REQUIRED`, no compile, creation feedback 0 for the pipeline and both stages. A draft of `0205` gave the vertex stage the cache hit bit alone (`0x2`), which the specification does not allow without the valid bit |
+| Creation feedback of the first pipeline without the flag, and of the next one with it | Valid and cache hit for both stages | The same |
+| First pipeline from the cache without that flag | Created, no compile | Created; 2 compiles, no conversion, the same pixels as without a cache |
+| 8 threads that create one pipeline at once from a new cache read from the same data | No compile | All created; 2 compiles in total |
+| A stored library whose MSL is broken | Compiled and failed in `vkCreatePipelineCache()`; its pipeline fails | Its pipeline fails and compiles it; a second attempt fails without a compile; another pipeline of the cache is created and draws correctly |
+| A cache read and never used, then destroyed with its device, with `MallocPreScribble=1` | No crash | No crash. A draft of `0205` left the MTLLibrary pointer of a pending library uninitialized and crashed in its destructor on the `x86_64` slice; on `arm64` the scribble pattern is a tagged Objective-C pointer, which release ignores, so the check cannot catch it there |
+| Data written by a cache that was read and not used, and by an empty cache that such a cache was merged into | Same size as the input | Same size; a new process creates every pipeline of the probe from either without a conversion, with the same pixels |
+
+- A cache whose stored libraries are compiled, merged into an empty one: in `1.4.2-patched.4` the copies are pending, and the first pipeline from the merged cache compiles them once, without a conversion; in the base the copies share the compiled libraries.
+- The `pipelineCacheUUID` follows the patched `HEAD`, so `1.4.2-patched.4` ignores cache data written by `1.4.2-patched.3`. After an upgrade the first start still begins with an empty cache; the shorter `vkCreatePipelineCache()` shows from the second start, with data that this build wrote.
+
+Not verified: the game with this patch, and the time it saves there; pipelines with macro specialization from a stored library.
+
+### Taken
+
+| Patch | Author | Source | Behaviour | Modifications |
+|---|---|---|---|---|
+| `0205` | WIndFate | Runeon | A shader library read from cache data is compiled when a pipeline first finds it, under the cache lock, once. A failed compile is not repeated. `FAIL_ON_PIPELINE_COMPILE_REQUIRED` returns `VK_PIPELINE_COMPILE_REQUIRED` for a library that is not compiled yet. The cache hit feedback bit is set only for a library that was found, and a stage without a function, or whose tessellation stage fails, reports no feedback bits; the base reported a cache hit alone for a stage whose library was not found or failed. A copy made by `vkMergePipelineCaches()` takes only the compressed MSL and the conversion results, and compiles on first use; it no longer shares the specialization variants of the source, which both libraries deleted. The clearing of the configuration result that `0201` added to `readData()` is removed, since nothing compiles there any more | Not applicable |
+
+### Known residuals
+
+- `0205`: the compile holds the lock of the pipeline cache, as the conversion and compile of a new library already do, so other pipelines that use the cache wait for it.
+- `0205`: a pipeline that compiles a pending library reports a cache hit for its stage, because no conversion was needed.
+- `0205`: a merged copy of a library that is already compiled is compiled again once in the destination cache.
+- `0201` is superseded by `0205` for `readData()`, which no longer compiles; its change there is removed. A failed library stays in the cache, is written out again, and is compiled once in each process that uses it.

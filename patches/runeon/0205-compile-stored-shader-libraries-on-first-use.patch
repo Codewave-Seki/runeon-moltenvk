@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WIndFate <windfate@vip.qq.com>
+Date: Sun, 29 Nov 2026 20:00:00 +0900
+Subject: [PATCH] Compile stored shader libraries on first use
+
+MVKPipelineCache::readData() adds every stored shader library with the
+constructor that decompresses its MSL and compiles it with Metal at
+once, so vkCreatePipelineCache() compiles the whole cache before it
+returns. An application that passes a large cache, for example one of
+about 1 GB with some 30,000 libraries, waits many minutes in that call
+whenever Metal's own shader cache does not already hold the libraries,
+typically before it has opened a window.
+
+A library read from cache data now keeps its conversion configuration,
+its conversion results and its compressed MSL, and is marked as
+pending. MVKShaderLibraryCache::getShaderLibrary() compiles a pending
+library when a pipeline finds it, under the lock that its caller
+already holds for the cache, so concurrent pipelines compile it once.
+The pending flag tells a library that is not compiled yet from one
+whose compile failed: both have a nil MTLLibrary, and a failed one is
+not compiled again, so only the pipelines that use it fail, as before.
+A pipeline created with
+VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT gets no
+pending library and returns VK_PIPELINE_COMPILE_REQUIRED instead of
+compiling it. A library that is pending has a nil MTLLibrary, which is
+now initialized for every constructor, since the destructor releases it.
+
+Creation feedback without the valid bit must have no other bits. The
+cache hit bit is now set only for a library that was found, and a
+stage whose function is not created, or whose tessellation stage
+fails, reports no bits; before, a pipeline that returned
+VK_PIPELINE_COMPILE_REQUIRED or failed reported a cache hit alone.
+The compile of a pending library is added to the duration of its
+stage feedback.
+
+Writing a cache uses the stored compressed MSL and results, which a
+pending library keeps unchanged. vkMergePipelineCaches() copies
+libraries without the lock of the source cache, where another thread
+may now compile them, so a copy takes only the compressed MSL and the
+results, which never change, and is pending. It also starts without
+the specialization variants of the source, which both destructors
+deleted before. Libraries converted in this process and specialization
+variants still compile at once.
+
+Since readData() no longer compiles, the clearing of the configuration
+result that 0201 added there has nothing left to clear and is removed.
+
+This is a Runeon downstream fix, written for this patch series and not
+taken from a fork. It has no environment switch: building without the
+patch restores the base behaviour.
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm   | 13 ++---
+ .../MoltenVK/GPUObjects/MVKShaderModule.h     |  8 ++-
+ .../MoltenVK/GPUObjects/MVKShaderModule.mm    | 49 ++++++++++++++++---
+ 3 files changed, 52 insertions(+), 18 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 15f4b147..a724c869 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -538,7 +538,7 @@ static void populateResourceUsage(MVKPipelineStageResourceInfo& dst, SPIRVToMSLC
+ 	if (pVertexFB) {
+ 		if (!res) {
+ 			// Compilation of the shader will have enabled the flag, so I need to turn it off.
+-			mvkDisableFlags(pVertexFB->flags, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
++			pVertexFB->flags = 0;	// Downstream change: also the cache hit bit, which needs the valid bit
+ 		}
+ 		pVertexFB->duration += mvkGetElapsedNanoseconds(startTime);
+ 	}
+@@ -561,7 +561,7 @@ static void populateResourceUsage(MVKPipelineStageResourceInfo& dst, SPIRVToMSLC
+ 	initTessOutputStrides(tcSizes[0], tcSizes[1], tcSizes[2]);
+ 	if (pTessCtlFB) {
+ 		if (!res) {
+-			mvkDisableFlags(pTessCtlFB->flags, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
++			pTessCtlFB->flags = 0;	// Downstream change: also the cache hit bit, which needs the valid bit
+ 		}
+ 		pTessCtlFB->duration += mvkGetElapsedNanoseconds(startTime);
+ 	}
+@@ -2725,7 +2725,7 @@ static void setDepthClipConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
+ 	MVKShaderLibraryCache* slCache = getShaderLibraryCache(shaderModule->getKey());
+ 	MVKShaderLibrary* shLib = slCache->getShaderLibrary(pContext, shaderModule, pipeline, &wasAdded, pShaderFeedback, startTime);
+ 	if (wasAdded) { markDirty(); }
+-	else if (pShaderFeedback) { mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT); }
++	else if (shLib && pShaderFeedback) { mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT); }	// Downstream change: only for a library found
+ 	return shLib;
+ }
+ 
+@@ -2927,13 +2927,6 @@ static void setDepthClipConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
+ 					addPerformanceInterval(getPerformanceStats().pipelineCache.readPipelineCache, startTime);
+ 					slCache->addShaderLibrary(&shaderConversionConfig, resultInfo, compressedMSL);
+ 
+-					// Downstream change: Metal can fail to compile a stored entry, as it failed when the
+-					// entry was added. That failure is already logged, and a pipeline that uses the entry
+-					// still fails as it did then. It must not fail vkCreatePipelineCache, which returns no
+-					// cache, for data that vkGetPipelineCacheData returned. A later read error still fails.
+-					// ponytail: the failed entry stays in the cache and is compiled again on every load.
+-					clearConfigurationResult();
+-
+ 					break;
+ 				}
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
+index c5b74991..65e1f2c7 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
+@@ -122,7 +122,8 @@ public:
+ 	MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
+ 					 const mvk::SPIRVToMSLConversionResultInfo& resultInfo,
+ 					 const MVKCompressor<std::string> compressedMSL,
+-					 const std::vector<std::pair<uint32_t, MVKShaderMacroValue>>* specializationMacroDef = nullptr);
++					 const std::vector<std::pair<uint32_t, MVKShaderMacroValue>>* specializationMacroDef = nullptr,
++					 bool compileOnFirstUse = false);
+ 
+ 	MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
+ 					 const void* mslCompiledCodeData,
+@@ -146,17 +147,20 @@ protected:
+     MTLFunctionConstant* getFunctionConstant(NSArray<MTLFunctionConstant*>* mtlFCs, NSUInteger mtlFCID);
+ 	void compileLibrary(const std::string& msl,
+ 						const std::vector<std::pair<uint32_t, MVKShaderMacroValue> >* specializationMacroDef = nullptr);
++	void compilePendingLibrary();
+ 	void compressMSL(const std::string& msl);
+ 	void decompressMSL(std::string& msl);
+ 	MVKCompressor<std::string>& getCompressedMSL() { return _compressedMSL; }
+ 
+ 	MVKVulkanAPIDeviceObject* _owner;
+-	id<MTLLibrary> _mtlLibrary;
++	id<MTLLibrary> _mtlLibrary = nil;	// Downstream change: a pending library has none, and the destructor releases it
+ 	MVKCompressor<std::string> _compressedMSL;
+ 	mvk::SPIRVToMSLConversionResultInfo _shaderConversionResultInfo;
+ 
+ 	/** When true, representing a library created with source, but never specialized */
+ 	bool _maySpecializeWithMacro;
++	/** Downstream change: read from pipeline cache data, or copied by a merge, and not compiled yet. False with a nil _mtlLibrary is a failed compile. */
++	bool _isCompilePending = false;
+ 	/** Can only be populated when _maySpecializeWithMacro is true */
+ 	std::map<std::vector<std::pair<uint32_t, MVKShaderMacroValue>>, MVKShaderLibrary *> _specializationVariants;
+ };
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
+index 948f535d..c208cd4e 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
+@@ -213,18 +213,34 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ MVKShaderLibrary::MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
+ 								   const SPIRVToMSLConversionResultInfo& resultInfo,
+ 								   const MVKCompressor<std::string> compressedMSL,
+-								   const vector<pair<uint32_t, MVKShaderMacroValue> >* specializationMacroDef) :
++								   const vector<pair<uint32_t, MVKShaderMacroValue> >* specializationMacroDef,
++								   bool compileOnFirstUse) :
+ 	MVKBaseDeviceObject(owner->getDevice()),
+ 	_owner(owner),
+ 	_maySpecializeWithMacro(specializationMacroDef == nullptr) {
+ 
+ 	_shaderConversionResultInfo = resultInfo;
+ 	_compressedMSL = compressedMSL;
++	// Downstream change: a library read from pipeline cache data is compiled when a pipeline first uses it.
++	// Compiling every stored library while vkCreatePipelineCache runs can take minutes for a large cache.
++	if (compileOnFirstUse) {
++		_isCompilePending = true;
++		return;
++	}
+ 	string msl;
+ 	decompressMSL(msl);
+ 	compileLibrary(msl, specializationMacroDef);
+ }
+ 
++// Downstream change: compiles a library that was read from pipeline cache data. The caller holds the lock of the
++// cache that owns this library, so it compiles once. A failed compile leaves a nil _mtlLibrary and is not repeated.
++void MVKShaderLibrary::compilePendingLibrary() {
++	string msl;
++	decompressMSL(msl);
++	compileLibrary(msl);
++	_isCompilePending = false;
++}
++
+ void MVKShaderLibrary::compileLibrary(const string& msl,
+ 									  const vector<pair<uint32_t, MVKShaderMacroValue> >* specializationMacroDef) {
+ 	MVKShaderLibraryCompiler* slc = new MVKShaderLibraryCompiler(_owner);
+@@ -270,10 +286,12 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ MVKShaderLibrary::MVKShaderLibrary(const MVKShaderLibrary& other) :
+ 	MVKBaseDeviceObject(other._device),
+ 	_owner(other._owner),
+-	_maySpecializeWithMacro(other._maySpecializeWithMacro),
+-	_specializationVariants(other._specializationVariants) {
++	_maySpecializeWithMacro(other._maySpecializeWithMacro) {
+ 
+-	_mtlLibrary = [other._mtlLibrary retain];
++	// Downstream change: vkMergePipelineCaches copies without the lock of the source cache, where another thread
++	// may compile the library, so the copy reads only what never changes and compiles on first use itself. It
++	// starts without specialization variants, which the destructors of both libraries would otherwise delete.
++	_isCompilePending = true;
+ 	_shaderConversionResultInfo = other._shaderConversionResultInfo;
+ 	_compressedMSL = other._compressedMSL;
+ }
+@@ -323,6 +341,21 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 														  uint64_t startTime) {
+ 	bool wasAdded = false;
+ 	MVKShaderLibrary* shLib = findShaderLibrary(pShaderConfig, pShaderFeedback, startTime);
++
++	// Downstream change: a library read from pipeline cache data is compiled here, under the lock that the caller
++	// holds for this cache, so concurrent pipelines compile it once. A pipeline that must not compile gets none.
++	// ponytail: the compile holds the cache lock, as adding a new library does; other pipelines that use this
++	// cache wait for it.
++	if (shLib && shLib->_isCompilePending) {
++		if (pipeline->shouldFailOnPipelineCompileRequired()) {
++			shLib = nullptr;
++		} else {
++			uint64_t compileStart = pShaderFeedback ? mvkGetTimestamp() : 0;
++			shLib->compilePendingLibrary();
++			if (pShaderFeedback) { pShaderFeedback->duration += mvkGetElapsedNanoseconds(compileStart); }
++		}
++	}
++
+ 	if ( !shLib && !pipeline->shouldFailOnPipelineCompileRequired() ) {
+ 		SPIRVToMSLConversionResult conversionResult;
+ 		if (shaderModule->convert(pShaderConfig, conversionResult)) {
+@@ -369,7 +402,7 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ MVKShaderLibrary* MVKShaderLibraryCache::addShaderLibrary(const SPIRVToMSLConversionConfiguration* pShaderConfig,
+ 														  const SPIRVToMSLConversionResultInfo& resultInfo,
+ 														  const MVKCompressor<std::string> compressedMSL) {
+-	MVKShaderLibrary* shLib = new MVKShaderLibrary(_owner, resultInfo, compressedMSL);
++	MVKShaderLibrary* shLib = new MVKShaderLibrary(_owner, resultInfo, compressedMSL, nullptr, true);	// Downstream change: compile on first use
+ 	_shaderLibraries.emplace_back(*pShaderConfig, shLib);
+ 	return shLib;
+ }
+@@ -412,7 +445,11 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 		pShaderConfig->markAllInterfaceVarsAndResourcesUsed();
+ 	}
+ 
+-	return mvkLib ? mvkLib->getMTLFunction(pSpecializationInfo, pShaderFeedback, this) : MVKMTLFunctionNull;
++	MVKMTLFunction func = mvkLib ? mvkLib->getMTLFunction(pSpecializationInfo, pShaderFeedback, this) : MVKMTLFunctionNull;
++	// Downstream change: feedback without the valid bit must have no other bits, such as a cache hit for a library
++	// that failed to compile, or that is not compiled yet and may not be compiled.
++	if ( !func.getMTLFunction() && pShaderFeedback ) { pShaderFeedback->flags = 0; }
++	return func;
+ }
+ 
+ // Downstream change (not in upstream MoltenVK): SPIRV-Cross honours SPIR-V NoContraction ("precise") by routing float
+-- 
+2.54.0 (Apple Git-157)
+

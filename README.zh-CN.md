@@ -9,7 +9,7 @@
 ## 基线与当前补丁集
 
 - 上游基线：MoltenVK `main` 的 `5189f8de`（`v1.4.2-58-g5189f8de`），固定在 [`base/moltenvk-main-5189f8de.json`](base/moltenvk-main-5189f8de.json)。依赖遵循其 `ExternalRevisions`
-- 当前补丁集：[`1.4.2-patched.3`](patchsets/1.4.2-patched.3/manifest.json)，共 15 个补丁。其 Git tag 是下游所用构建的源码依据；不提供二进制 Release。ID 保留上游最后一个发布版本；源码自身的版本常量为 1.4.3，上游尚未发布该版本
+- 当前补丁集：[`1.4.2-patched.4`](patchsets/1.4.2-patched.4/manifest.json)，共 16 个补丁。其 Git tag 是下游所用构建的源码依据；不提供二进制 Release。ID 保留上游最后一个发布版本；源码自身的版本常量为 1.4.3，上游尚未发布该版本
 - 审查记录：见 [MAINTENANCE.md](MAINTENANCE.md#review-records)
 
 ## 仓库结构
@@ -38,6 +38,7 @@
 - 编译 Metal 因以下原因拒绝的管线：顶点着色器读取管线未描述的属性，片段输出与 32 位颜色附件的类型不符，或片段着色器读取顶点着色器未写入的输入
 - 跳过空管线的绘制和 dispatch，而不是崩溃
 - 用 LZ4 压缩为 pipeline cache 数据保留的着色器源码
+- 从 pipeline cache 数据读取的着色器在 pipeline 首次使用时才编译，而不是在 `vkCreatePipelineCache` 中全部编译
 
 ## 验证与构建
 

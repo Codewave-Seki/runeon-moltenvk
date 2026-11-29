@@ -10,13 +10,14 @@ This repository carries a patch series on a pinned MoltenVK commit. What may ent
 | [LINEAR-TILING-FALLBACK-20261110](docs/upstream-reviews.md#linear-tiling-fallback-20261110) | KhronosGroup/MoltenVK pull 2825: linear-tiled 3D, mipmapped and array images created with optimal tiling | `1.4.2-patched.2` |
 | [PIPELINE-CACHE-STORED-COMPILE-FAILURE-20261110](docs/upstream-reviews.md#pipeline-cache-stored-compile-failure-20261110) | Runeon fix: a stored shader library that fails to compile no longer fails `vkCreatePipelineCache` | `1.4.2-patched.2` |
 | [PIPELINE-INTERFACE-AND-CACHE-20261129](docs/upstream-reviews.md#pipeline-interface-and-cache-20261129) | Pipelines that Metal rejects for a stage interface, null pipelines, and LZ4 for retained MSL | `1.4.2-patched.3` |
+| [PIPELINE-CACHE-COMPILE-ON-FIRST-USE-20261129](docs/upstream-reviews.md#pipeline-cache-compile-on-first-use-20261129) | Runeon fix: shader libraries read from pipeline cache data compile when a pipeline first uses them | `1.4.2-patched.4` |
 
 ## Gates for entering a patch set
 
 - For a fix from a fork, record the source URL and full commit SHAs, and keep the original author.
 - Apply with `git am` and no conflict; describe any adaptation in the commit message.
 - Build for `x86_64` and `arm64` with `scripts/build.sh`.
-- Run a before-and-after probe for every behaviour a small program can observe. `tests/run.sh <dylib>` holds the probes for `0110`, `0112` and `0202` to `0204`; extend it rather than starting another one. Say plainly what only a game or only reading the code can show.
+- Run a before-and-after probe for every behaviour a small program can observe. `tests/run.sh <dylib>` holds the probes for `0110`, `0112` and `0202` to `0205`; extend it rather than starting another one. Say plainly what only a game or only reading the code can show.
 
 ## Environment switches
 
@@ -40,8 +41,9 @@ Documented exceptions to one switch per behaviour change:
 
 - `0101` has no switch: to isolate the change, build without the patch.
 - The draw clamp in `0102` has no switch: it acts only where the base writes past its buffers.
-- `0201` has no switch: it acts only where the base fails `vkCreatePipelineCache`.
+- `0201` has no switch: it acts only where the base fails `vkCreatePipelineCache`. In `1.4.2-patched.4`, `0205` removes its change, because `readData()` no longer compiles.
 - `0203` has no switch: it acts only where the base crashes.
+- `0205` has no switch: to isolate the change, build without the patch.
 
 ## Patch notes
 
