@@ -9,7 +9,7 @@
 ## ベースラインと現在のパッチセット
 
 - 上流ベース：MoltenVK `main` の `5189f8de`（`v1.4.2-58-g5189f8de`）。[`base/moltenvk-main-5189f8de.json`](base/moltenvk-main-5189f8de.json) に固定しています。依存関係はその `ExternalRevisions` に従います
-- 現在のパッチセット：[`1.4.2-patched.4`](patchsets/1.4.2-patched.4/manifest.json)。パッチ 16 件。その Git タグが、下流で使われるビルドのソースの正式な記録です。バイナリの Release は提供しません。ID は上流の最新リリースを保持します。ソース自体のバージョン定数は 1.4.3 ですが、上流はまだリリースしていません
+- 現在のパッチセット：[`1.4.2-patched.5`](patchsets/1.4.2-patched.5/manifest.json)。パッチ 17 件。その Git タグが、下流で使われるビルドのソースの正式な記録です。バイナリの Release は提供しません。ID は上流の最新リリースを保持します。ソース自体のバージョン定数は 1.4.3 ですが、上流はまだリリースしていません
 - レビュー：[MAINTENANCE.md](MAINTENANCE.md#review-records) を参照してください
 
 ## リポジトリ構成
@@ -39,6 +39,7 @@
 - null パイプラインの描画と dispatch を、クラッシュする代わりにスキップする
 - pipeline cache データ用に保持するシェーダーソースを LZ4 で圧縮する
 - pipeline cache データから読み込んだシェーダーを、`vkCreatePipelineCache` ですべてコンパイルするのではなく、pipeline が初めて使うときにコンパイルする
+- パッチセットをまたいで pipeline cache データを読めるようにする。`pipelineCacheUUID` の Git リビジョンを固定のキャッシュ互換識別子に置き換える
 
 ## 検証とビルド
 

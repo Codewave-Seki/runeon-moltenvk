@@ -271,3 +271,39 @@ Not verified: the game with this patch, and the time it saves there; pipelines w
 - `0205`: a pipeline that compiles a pending library reports a cache hit for its stage, because no conversion was needed.
 - `0205`: a merged copy of a library that is already compiled is compiled again once in the destination cache.
 - `0201` is superseded by `0205` for `readData()`, which no longer compiles; its change there is removed. A failed library stays in the cache, is written out again, and is compiled once in each process that uses it.
+
+<a id="pipeline-cache-identity-20261130"></a>
+## PIPELINE-CACHE-IDENTITY-20261130
+
+- Base: unchanged, `5189f8de86ec365860f63bf1da736815cfaea5cd`.
+- Patch set: `1.4.2-patched.5`, which keeps every patch of `1.4.2-patched.4` and adds `0206`.
+- Source: none. `0206` is a Runeon fix written for this series; it is not proposed upstream.
+
+### Why
+
+`MVKPhysicalDevice::initPipelineCacheUUID()` puts the first 8 hexadecimal digits of the MoltenVK Git revision into the first 4 bytes of `pipelineCacheUUID`, and `MVKPipelineCache::readData()` ignores cache data with another UUID. Each patch set of this series has another `HEAD`, so each update made applications discard their whole pipeline cache: `1.4.2-patched.3` reports `5BA049B7-1B00-0209-0000-000100000000` and `1.4.2-patched.4` `A9E8A851-1B00-0209-0000-000100000000`. Detroit: Become Human saves about 1 GB with some 99,000 pipelines, which take about 20 minutes to build again. In a maintainer experiment, a `1.4.2-patched.4` build with only the first 4 bytes aligned read the game's 1.04 GB cache saved by `1.4.2-patched.3` with no shader compile; that run is not repeated here.
+
+### Evidence
+
+Observed on an Apple M3 Max with macOS 27.0, with `tests/run.sh` on the `arm64` slice and, under Rosetta 2, the `x86_64` slice. The cache data is the probe's own, written by `write`. This is not a conformance statement.
+
+| Check | `1.4.2-patched.3` | `1.4.2-patched.4` | `1.4.2-patched.5` |
+|---|---|---|---|
+| `pipelineCacheUUID` | `5BA049B7-1B00-0209-0000-000100000000` | `A9E8A851-1B00-0209-0000-000100000000` | `5BA049B7-1B00-0209-0000-000100000000`, with build `HEAD` `4bcf7db5` |
+| Probe cache data written | 10,756 bytes | The same bytes except the 4 of the identifier | The same bytes as `1.4.2-patched.3` |
+| Data written by `1.4.2-patched.3`, read | Read | Ignored: the pipelines convert their shaders | Read: every pipeline of the probe is created without a conversion and draws the same pixels as its reference pipeline |
+| Data with the first word `A9E8A851`, or another OS and GPU word | Ignored | The first word is accepted, the other ignored | Both ignored: the cache writes 36 bytes, the size of an empty one |
+
+`identity` in `tests/run.sh` checks the value of the first word, the two rejections, and that data which the dylib under test wrote, with the first word of `1.4.2-patched.3`, is read without a conversion. It never reads data written by another build. The rows on data written by `1.4.2-patched.3` and on the written bytes come from a manual cross-build check: `write` with the `1.4.2-patched.3` dylib, `read` with each later one, and `cmp` of the data each build writes. That check is manual and must be repeated for every "keep" of the identifier. Against `1.4.2-patched.4` the automated `identity` fails the first word, the rejection of `A9E8A851`, and the read without conversion. The rejection of another OS and GPU word passes with or without `0206`: it guards the header check, which `0206` does not change.
+
+Not verified: the game with a `1.4.2-patched.5` build; that cache data of other games written by `1.4.2-patched.3` holds nothing that this build reads differently, beyond the review of the diffs listed in [Pipeline cache identity](../MAINTENANCE.md#pipeline-cache-identity).
+
+### Taken
+
+| Patch | Author | Source | Behaviour | Modifications |
+|---|---|---|---|---|
+| `0206` | WIndFate | Runeon | The first word of `pipelineCacheUUID` is the constant `0x5BA049B7` instead of the Git revision, in the byte order of the base. The rest of the UUID and the header checks are unchanged | Not applicable |
+
+### Known residuals
+
+- `0206`: the identifier changes only by hand. A patch that changes what is written, its keys or the MSL, without changing it, lets an older cache be read with a different meaning; `MAINTENANCE.md` records the call for every patch.

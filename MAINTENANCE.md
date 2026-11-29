@@ -11,13 +11,14 @@ This repository carries a patch series on a pinned MoltenVK commit. What may ent
 | [PIPELINE-CACHE-STORED-COMPILE-FAILURE-20261110](docs/upstream-reviews.md#pipeline-cache-stored-compile-failure-20261110) | Runeon fix: a stored shader library that fails to compile no longer fails `vkCreatePipelineCache` | `1.4.2-patched.2` |
 | [PIPELINE-INTERFACE-AND-CACHE-20261129](docs/upstream-reviews.md#pipeline-interface-and-cache-20261129) | Pipelines that Metal rejects for a stage interface, null pipelines, and LZ4 for retained MSL | `1.4.2-patched.3` |
 | [PIPELINE-CACHE-COMPILE-ON-FIRST-USE-20261129](docs/upstream-reviews.md#pipeline-cache-compile-on-first-use-20261129) | Runeon fix: shader libraries read from pipeline cache data compile when a pipeline first uses them | `1.4.2-patched.4` |
+| [PIPELINE-CACHE-IDENTITY-20261130](docs/upstream-reviews.md#pipeline-cache-identity-20261130) | Runeon fix: a fixed cache-compatibility identifier in `pipelineCacheUUID` instead of the Git revision | `1.4.2-patched.5` |
 
 ## Gates for entering a patch set
 
 - For a fix from a fork, record the source URL and full commit SHAs, and keep the original author.
 - Apply with `git am` and no conflict; describe any adaptation in the commit message.
 - Build for `x86_64` and `arm64` with `scripts/build.sh`.
-- Run a before-and-after probe for every behaviour a small program can observe. `tests/run.sh <dylib>` holds the probes for `0110`, `0112` and `0202` to `0205`; extend it rather than starting another one. Say plainly what only a game or only reading the code can show.
+- Run a before-and-after probe for every behaviour a small program can observe. `tests/run.sh <dylib>` holds the probes for `0110`, `0112` and `0202` to `0206`; extend it rather than starting another one. Say plainly what only a game or only reading the code can show.
 
 ## Environment switches
 
@@ -44,16 +45,36 @@ Documented exceptions to one switch per behaviour change:
 - `0201` has no switch: it acts only where the base fails `vkCreatePipelineCache`. In `1.4.2-patched.4`, `0205` removes its change, because `readData()` no longer compiles.
 - `0203` has no switch: it acts only where the base crashes.
 - `0205` has no switch: to isolate the change, build without the patch.
+- `0206` has no switch: to isolate the change, build without the patch.
 
 ## Patch notes
 
-- Pipeline cache: MoltenVK derives `pipelineCacheUUID` from the first 8 hexadecimal digits of the Git `HEAD` of the build tree, so a build from the patched tree does not share a cache with the base or with another patch set. `common.sh` fixes the committer and dates so that `HEAD` is reproducible.
+- Pipeline cache: up to `1.4.2-patched.4`, MoltenVK derives the first word of `pipelineCacheUUID` from the first 8 hexadecimal digits of the Git `HEAD` of the build tree, so no two patch sets share a cache. From `1.4.2-patched.5`, `0206` puts a fixed identifier there; see [Pipeline cache identity](#pipeline-cache-identity).
 - Prefilled command buffers: with `MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS` set, a command buffer keeps the cap of its encode for that one submission. MoltenVK clears the prefilled buffer on submit, and later submissions encode again with the current cap.
 - One-shot commands: `0107` can lose draws of a one-shot command with `maxDrawCount` above 1024 permanently. See the review record.
 - Immediate encoding: following commands are not recorded yet when dynamic rendering begins, so `0108` has no effect and draws convert in place.
 - A second device: `0107` keeps one process-wide counter bound to the first device with a capped command. Other devices get no cap.
 - Linear images created with optimal tiling: host access to such an image under `0109` does not follow the linear layout; see [the review record](docs/upstream-reviews.md#linear-tiling-fallback-20261110).
 - Pipeline compile errors: `0112` and `0204` act after a failed compile, which stays in the log and is followed by a warning that the pipeline is compiled again.
+
+## Pipeline cache identity
+
+`0206` sets the first word of `pipelineCacheUUID` to the constant `kMVKPipelineCacheCompatibilityID`. MoltenVK ignores pipeline cache data whose UUID differs, so the constant decides whether cache data saved by an earlier build is read. The rest of the UUID (OS version, GPU families, Metal features) and the vendor and device checks of the header stay as in the base.
+
+- Keep the identifier for changes to logging, locking, object lifetime or compile timing.
+- Change it for any change to serialization, cache keys, MSL generation (SPIRV-Cross output), resource binding, or the interpretation of cached metadata.
+- A new upstream base or a dependency bump (SPIRV-Cross and others) changes it by default; keep it only after checking that the written data and the MSL are the same.
+- Never derive it from the upstream version string.
+- Every new patch records its call in the list below, after reading its diff.
+- Every "keep" is checked by hand across builds, because `tests/run.sh` reads only data that the dylib under test wrote: write cache data with the previous patch set's dylib (`probe <dylib> write <file>`), `read` it with the new one, and compare with `cmp` the data that each build writes. Only the identifier may differ.
+
+The current value, `0x5BA049B7`, is the revision word that `1.4.2-patched.3` wrote, so data saved by that build stays readable. It stands for the `1.4.2-patched.3` series on base `5189f8de`; the `01NN` patches entered with that series and are covered by the value.
+
+- `0201` keep: error handling while cache data is read; nothing written or keyed changes.
+- `0202` keep: only the default compression of retained MSL; each entry records its algorithm, and both forms are read.
+- `0203` keep: command encoding of a null pipeline; no cache data is involved.
+- `0204` keep: a corrected fragment shader is a new module with its own key and MSL, added beside the original entries, which do not change. Reading data saved without `0204` makes the corrected pipeline convert once. It entered with `1.4.2-patched.3`, which the value covers either way.
+- `0205` keep: compile timing, the lock, feedback bits and merge copies. The writer is unchanged; cache data written by `1.4.2-patched.3` and `1.4.2-patched.4` for the probe differs only in the identifier.
 
 ## Release policy
 

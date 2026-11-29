@@ -9,7 +9,7 @@ A patched [MoltenVK](https://github.com/KhronosGroup/MoltenVK): a pinned upstrea
 ## Baseline and current patch set
 
 - Upstream base: MoltenVK `main` at `5189f8de` (`v1.4.2-58-g5189f8de`), pinned in [`base/moltenvk-main-5189f8de.json`](base/moltenvk-main-5189f8de.json). Dependencies follow its `ExternalRevisions`
-- Current patch set: [`1.4.2-patched.4`](patchsets/1.4.2-patched.4/manifest.json), with 16 patches. Its Git tag is the source of record for builds consumed downstream; there are no binary Releases. The ID keeps the last upstream release; the source's own version constant says 1.4.3, which upstream has not released
+- Current patch set: [`1.4.2-patched.5`](patchsets/1.4.2-patched.5/manifest.json), with 17 patches. Its Git tag is the source of record for builds consumed downstream; there are no binary Releases. The ID keeps the last upstream release; the source's own version constant says 1.4.3, which upstream has not released
 - Reviewed: see [MAINTENANCE.md](MAINTENANCE.md#review-records)
 
 ## Repository layout
@@ -39,6 +39,7 @@ Every change is generic and on by default, and never matches a game. Each non-tr
 - Skip the draws and dispatches of a null pipeline instead of crashing
 - Compress the shader source retained for pipeline cache data with LZ4
 - Compile the shaders read from pipeline cache data when a pipeline first uses them, instead of all of them in `vkCreatePipelineCache`
+- Keep pipeline cache data readable across patch sets: a fixed cache-compatibility identifier replaces the Git revision in `pipelineCacheUUID`
 
 ## Verify and build
 

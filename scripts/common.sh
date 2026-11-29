@@ -22,7 +22,7 @@ base_id_ref="$(jq -er '.baseId' "$patch_manifest" 2>/dev/null)" \
 base_manifest="$repo_root/base/$base_id_ref.json"
 
 # git am needs a committer. Fixed values and author dates make the patched HEAD
-# reproducible; MoltenVK derives its pipelineCacheUUID from that HEAD.
+# reproducible; before 0206, MoltenVK derives its pipelineCacheUUID from that HEAD.
 export GIT_COMMITTER_NAME="MoltenVK patch series" GIT_COMMITTER_EMAIL="noreply@example.invalid"
 
 die() {

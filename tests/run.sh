@@ -54,6 +54,7 @@ for arch in arm64 x86_64; do
   run "write a cache, compression off" MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM=0 "$probe" "$dylib" write "$out/plain"
   run "read a cache" "$probe" "$dylib" read "$out/lz4"
   run "read a cache that is not compressed" "$probe" "$dylib" read "$out/plain"
+  run "pipeline cache identity" "$probe" "$dylib" identity "$out/lz4"
   run "read a compressed cache, compression off" MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM=0 "$probe" "$dylib" read "$out/lz4"
   run "compile stored shaders on first use" "$probe" "$dylib" defer "$out/lz4"
   run "read a cache saved before use" "$probe" "$dylib" read "$out/lz4.saved"

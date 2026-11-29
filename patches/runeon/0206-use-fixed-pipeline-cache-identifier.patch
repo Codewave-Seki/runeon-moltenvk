@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WIndFate <windfate@vip.qq.com>
+Date: Mon, 30 Nov 2026 12:00:00 +0900
+Subject: [PATCH] Use a fixed identifier for the pipeline cache UUID
+
+MVKPhysicalDevice::initPipelineCacheUUID() puts the first 8 hexadecimal
+digits of the MoltenVK Git revision into the first 4 bytes of
+pipelineCacheUUID, and MVKPipelineCache::readData() ignores cache data
+whose UUID differs. Every patch set of this series has another HEAD, so
+every update made applications discard their whole pipeline cache,
+although its format, keys and MSL had not changed. Detroit: Become
+Human saves about 1 GB with some 99,000 pipelines and needs about 20
+minutes to build them again.
+
+Put a fixed cache-compatibility identifier in those 4 bytes instead,
+with the byte order of the base. The identifier is 0x5BA049B7, the
+revision word that 1.4.2-patched.3 wrote, so cache data saved by that
+build stays readable: nothing that 1.4.2-patched.4 and this patch add
+changes what is written or how it is read. The other bytes of the UUID,
+the OS version, GPU families and Metal features, and the vendor and
+device checks of the header are unchanged.
+
+The identifier changes when cached data or its meaning changes; the
+rule is in the "Pipeline cache identity" section of MAINTENANCE.md.
+
+This is a Runeon downstream fix, written for this patch series and not
+taken from a fork. It has no environment switch: building without the
+patch restores the base behaviour.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 359f8a2b..b74aac3f 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3297,10 +3297,10 @@ static uint32_t mvkGetEntryProperty(io_registry_entry_t entry, CFStringRef prope
+ 
+ 	size_t uuidComponentOffset = 0;
+ 
+-	// First 4 bytes contains MoltenVK revision.
+-	// This is captured either as the MoltenVK Git revision, or if that's not available, as the MoltenVK version.
+-	uint32_t mvkRev = getMoltenVKGitRevision();
+-	if ( !mvkRev ) { mvkRev = MVK_VERSION; }
++	// Downstream change: a fixed cache-compatibility identifier instead of the Git revision; MAINTENANCE.md,
++	// "Pipeline cache identity", says when it must change. 0x5BA049B7 is what 1.4.2-patched.3 wrote.
++	static constexpr uint32_t kMVKPipelineCacheCompatibilityID = 0x5BA049B7;
++	uint32_t mvkRev = kMVKPipelineCacheCompatibilityID;
+ 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(mvkRev);
+ 	uuidComponentOffset += sizeof(mvkRev);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

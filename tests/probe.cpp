@@ -1,5 +1,6 @@
 // Before-and-after probe of the patches that a small program can observe. Loads a libMoltenVK.dylib directly.
 // usage: probe <dylib> draw | off | null | write <cache file> | read <cache file> | defer <cache file> | fail | destroy <cache file>
+//        | identity <cache file>
 // PROBE_METAL_SHADER_CACHE selects the directory of Metal's shader cache, which must exist.
 // Prints PASS or FAIL per check; the exit code is 0 only if every check passed. See run.sh.
 
@@ -24,7 +25,7 @@ using std::string;
 using std::vector;
 
 #define FUNCTIONS(X) \
-	X(vkGetPhysicalDeviceMemoryProperties) X(vkGetDeviceQueue) X(vkCreateShaderModule) X(vkCreatePipelineLayout) X(vkCreateGraphicsPipelines) \
+	X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceProperties) X(vkGetDeviceQueue) X(vkCreateShaderModule) X(vkCreatePipelineLayout) X(vkCreateGraphicsPipelines) \
 	X(vkCreateImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) X(vkBindImageMemory) X(vkCreateImageView) X(vkCreateBuffer) \
 	X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkMapMemory) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) \
 	X(vkEndCommandBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCreateRenderPass) X(vkCreateFramebuffer) \
@@ -940,8 +941,7 @@ static void checkCacheWrite(const char* path) {
 	check("cache written", writeFile(path, data));
 }
 
-static void checkCacheRead(const char* path) {
-	vector<uint8_t> data = readFile(path);
+static void checkCacheRead(const vector<uint8_t>& data) {
 	VkPipelineCache cache = createCache(data);
 	VkPipeline pipeline;
 	uint32_t converted = conversions();
@@ -961,6 +961,32 @@ static void checkCacheRead(const char* path) {
 	other.cache = cache;
 	other.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 	check("a shader that is not in the cache is not found", createPipeline(other, &pipeline) == VK_PIPELINE_COMPILE_REQUIRED);
+}
+
+// 0206: the first word of pipelineCacheUUID is 0x5BA049B7, written big-endian as 1.4.2-patched.3 wrote its Git
+// revision, whatever the Git revision of this build. Cache data with that word is read and used; data with another
+// word, or another OS and GPU word, is ignored. Its UUID sits after four 32-bit header fields.
+static void checkCacheIdentity(const char* path) {
+	VkPhysicalDeviceProperties props;
+	vkGetPhysicalDeviceProperties(physicalDevice, &props);
+	const uint8_t* u = props.pipelineCacheUUID;
+	printf("      pipelineCacheUUID %02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X\n",
+		   u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+	static const uint8_t id[] = {0x5B, 0xA0, 0x49, 0xB7};
+	check("the first word of pipelineCacheUUID is the fixed identifier 5BA049B7", memcmp(u, id, 4) == 0);
+
+	const size_t at = 16, emptySize = 16 + VK_UUID_SIZE + 4;	// header, then the EOF entry type
+	vector<uint8_t> data = readFile(path);
+	if (data.size() <= emptySize) { check("cache data to read", false); return; }
+	memcpy(&data[at], id, 4);	// The header of 1.4.2-patched.3; data written by this build already has it.
+	auto ignored = [&](size_t offset, const vector<uint8_t>& bytes) {
+		vector<uint8_t> other = data;
+		std::copy(bytes.begin(), bytes.end(), other.begin() + at + offset);
+		return cacheData(createCache(other)).size() == emptySize;
+	};
+	check("data with the first word A9E8A851 of 1.4.2-patched.4 is ignored", ignored(0, {0xA9, 0xE8, 0xA8, 0x51}));
+	check("data with another OS and GPU word is ignored", ignored(4, {uint8_t(u[4] ^ 1)}) && ignored(7, {uint8_t(u[7] ^ 1)}));
+	checkCacheRead(data);
 }
 
 // Stored shaders compile on first use, once. Writes the data of a cache read and not used, and of a cache that such a
@@ -1216,11 +1242,13 @@ int main(int argc, char** argv) {
 	} else if (mode == "write" && argc > 3) {
 		checkCacheWrite(argv[3]);
 	} else if (mode == "read" && argc > 3) {
-		checkCacheRead(argv[3]);
+		checkCacheRead(readFile(argv[3]));
 	} else if (mode == "defer" && argc > 3) {
 		checkDeferredCompile(argv[3]);
 	} else if (mode == "destroy" && argc > 3) {
 		checkDestroyUnused(argv[3]);
+	} else if (mode == "identity" && argc > 3) {
+		checkCacheIdentity(argv[3]);
 	} else if (mode == "fail") {
 		checkDeferredCompileFailure();
 	} else {
