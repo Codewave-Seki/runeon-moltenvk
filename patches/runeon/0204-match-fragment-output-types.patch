@@ -1,0 +1,534 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WIndFate <windfate@vip.qq.com>
+Date: Sun, 29 Nov 2026 17:00:00 +0900
+Subject: [PATCH] Compile again if a fragment output does not match its
+ attachment type
+
+Metal fails to compile a pipeline whose fragment output has another type
+than its color attachment ("output of type float4 is not compatible with
+a MTLPixelFormatR32Uint color attachment"), even with an empty write
+mask. Vulkan leaves the written value undefined but allows the
+pipeline.
+
+Keep the text of a Metal compile error. If it is this one, copy the
+SPIR-V of the fragment shader, give the outputs at an attachment with
+32-bit components the type of the attachment, convert the copy with the
+configuration of the first conversion, and compile the pipeline again.
+Loads and stores of these outputs bitcast the value, so the attachment
+gets the bits of the output, as if it had the format of the same size
+and the type of the output. The output, the attachment of the pipeline
+and the texture have the same type, so nothing that Metal does not allow
+is left.
+
+The copy is made at most once per pipeline. It has its own shader module
+key, because its code is different, so no entry of the original module
+is changed in memory or in pipeline cache data. The use of resources is
+the same, so the binding state of the stage is kept from the first
+conversion. The configuration result of the failed compile is cleared
+only if the second one succeeds. Pipelines that compile, other errors
+and timeouts are unchanged.
+
+An output that is an array or a matrix, has an initializer, or is used
+other than by loads, stores and access to one component is not changed,
+and neither is a shader with dual-source outputs. These pipelines fail
+as before. MVK_FIX_COLOR_ATTACHMENT_TYPES=0 disables it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h    |  13 +-
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm   | 114 +++++++++--
+ .../MoltenVKShaderConverter/SPIRVSupport.cpp  | 189 ++++++++++++++++++
+ .../MoltenVKShaderConverter/SPIRVSupport.h    |  11 +
+ 4 files changed, 307 insertions(+), 20 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index 73b0f599..b0df3504 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -29,6 +29,7 @@
+ #include "MVKInlineArray.h"
+ #include <MoltenVKShaderConverter/SPIRVReflection.h>
+ #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
++#include <functional>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <ostream>
+@@ -347,7 +348,10 @@ protected:
+ 	typedef MVKSmallVector<mvk::SPIRVShaderInterfaceVariable, 32> SPIRVShaderOutputs;
+ 	typedef MVKSmallVector<mvk::SPIRVShaderInterfaceVariable, 32> SPIRVShaderInputs;
+ 
+-    id<MTLRenderPipelineState> getOrCompilePipeline(MTLRenderPipelineDescriptor* plDesc, id<MTLRenderPipelineState>& plState);
++	id<MTLRenderPipelineState> getOrCompilePipeline(MTLRenderPipelineDescriptor* plDesc, id<MTLRenderPipelineState>& plState,
++													const std::function<bool(MTLRenderPipelineDescriptor*, const std::string&)>& correctInterface);
++	bool matchFragmentOutputTypes(MTLRenderPipelineDescriptor* plDesc, const mvk::SPIRVToMSLConversionConfiguration& shaderConfig, const VkPipelineShaderStageCreateInfo* pFragmentSS, const std::string& compileError);
++	MVKMTLFunction replaceShader(MVKShaderModule*& shaderModule, bool& ownsModule, const std::vector<uint32_t>& code, mvk::SPIRVToMSLConversionConfiguration shaderConfig, const VkPipelineShaderStageCreateInfo* pShaderStage, const char* pStageName);
+     id<MTLComputePipelineState> getOrCompilePipeline(MTLComputePipelineDescriptor* plDesc, id<MTLComputePipelineState>& plState, const char* compilerType,
+ 													 std::initializer_list<NSUInteger> reflectBufferIndexes = {}, NSUInteger* pReflectedSizes = nullptr);
+ 	bool compileTessVertexStageState(MTLComputePipelineDescriptor* vtxPLDesc, MVKMTLFunction* pVtxFunctions, VkPipelineCreationFeedback* pVertexFB);
+@@ -361,7 +365,7 @@ protected:
+     void addVertexInputToShaderConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig, const VkGraphicsPipelineCreateInfo* pCreateInfo);
+     void addNextStageInputToShaderConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig, SPIRVShaderInputs& inputs);
+     void addPrevStageOutputToShaderConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig, SPIRVShaderOutputs& outputs);
+-    MTLRenderPipelineDescriptor* newMTLRenderPipelineDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB);
++    MTLRenderPipelineDescriptor* newMTLRenderPipelineDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB);
+     MTLComputePipelineDescriptor* newMTLTessVertexStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, const VkPipelineShaderStageCreateInfo* pTessCtlSS, MVKMTLFunction* pVtxFunctions);
+ 	MTLComputePipelineDescriptor* newMTLTessControlStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, const VkPipelineShaderStageCreateInfo* pTessCtlSS, VkPipelineCreationFeedback* pTessCtlFB, const VkPipelineShaderStageCreateInfo* pVertexSS, const VkPipelineShaderStageCreateInfo* pTessEvalSS);
+ 	MTLRenderPipelineDescriptor* newMTLTessRasterStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, const VkPipelineShaderStageCreateInfo* pTessEvalSS, VkPipelineCreationFeedback* pTessEvalFB, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB, const VkPipelineShaderStageCreateInfo* pTessCtlSS);
+@@ -566,8 +570,11 @@ public:
+ 	 *
+ 	 * If the Metal pipeline compiler does not return within MVKConfiguration::metalCompileTimeout
+ 	 * nanoseconds, an error will be generated and logged, and nil will be returned.
++	 *
++	 * Downstream change: if pErrorText is given, it is set to the text of an error from Metal, and to
++	 * an empty string on success or timeout.
+ 	 */
+-	id<MTLRenderPipelineState> newMTLRenderPipelineState(MTLRenderPipelineDescriptor* mtlRPLDesc);
++	id<MTLRenderPipelineState> newMTLRenderPipelineState(MTLRenderPipelineDescriptor* mtlRPLDesc, std::string* pErrorText = nullptr);
+ 
+ 
+ #pragma mark Construction
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 98b3068c..7566735e 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -25,6 +25,7 @@
+ #include "MVKStrings.h"
+ #include "MTLRenderPipelineDescriptor+MoltenVK.h"
+ #include "mvk_datatypes.hpp"
++#include <MoltenVKShaderConverter/SPIRVSupport.h>
+ #include <sys/stat.h>
+ #include <sstream>
+ 
+@@ -1008,17 +1009,91 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ }
+ 
+ // Either returns an existing pipeline state or compiles a new one.
++// Downstream change: if Metal rejects the pipeline with an error for which correctInterface() changes plDesc, compiles it
++// again. correctInterface() makes each correction at most once, so this ends. Any other error is returned as before.
+ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPipelineDescriptor* plDesc,
+-																	 id<MTLRenderPipelineState>& plState) {
++																	 id<MTLRenderPipelineState>& plState,
++																	 const std::function<bool(MTLRenderPipelineDescriptor*, const std::string&)>& correctInterface) {
+ 	if ( !plState ) {
+-		MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(this);
+-		plState = plc->newMTLRenderPipelineState(plDesc);	// retained
+-		plc->destroy();
+-		if ( !plState ) { _hasValidMTLPipelineStates = false; }
++		VkResult priorResult = getConfigurationResult();
++		std::string compileError;
++		auto compile = [&] {
++			MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(this);
++			plState = plc->newMTLRenderPipelineState(plDesc, &compileError);	// retained
++			plc->destroy();
++		};
++		compile();
++		if ( !plState ) {
++			while ( !plState && correctInterface(plDesc, compileError) ) { compile(); }
++			if (plState) {
++				clearConfigurationResult();
++				setConfigurationResult(priorResult);
++			} else {
++				_hasValidMTLPipelineStates = false;
++			}
++		}
+ 	}
+ 	return plState;
+ }
+ 
++// Downstream change: replaces a shader of this pipeline by one with the same interface to resources but other code.
++// The original module, which other pipelines can use, and its entries in the caches are not changed.
++// Returns a null function if it does not compile.
++MVKMTLFunction MVKGraphicsPipeline::replaceShader(MVKShaderModule*& shaderModule,
++												  bool& ownsModule,
++												  const std::vector<uint32_t>& code,
++												  SPIRVToMSLConversionConfiguration shaderConfig,
++												  const VkPipelineShaderStageCreateInfo* pShaderStage,
++												  const char* pStageName) {
++	VkShaderModuleCreateInfo smInfo = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
++	smInfo.codeSize = code.size() * sizeof(uint32_t);
++	smInfo.pCode = code.data();
++	MVKShaderModule* newModule = new MVKShaderModule(getDevice(), &smInfo);
++
++	MVKMTLFunction func = getMTLFunction(shaderConfig, pShaderStage, nullptr, newModule, pStageName);
++	if ( !func.getMTLFunction() ) {
++		delete newModule;
++		return func;
++	}
++
++	if (ownsModule) { delete shaderModule; }
++	shaderModule = newModule;
++	ownsModule = true;
++	return func;
++}
++
++// Downstream change: Metal fails to compile a pipeline with a fragment output whose type does not match the type of its color
++// attachment, even if the color write mask is empty. Vulkan leaves the value undefined, so convert a copy of the fragment
++// shader whose outputs have the type of their attachment and keep the bits of the values. The format of the attachment stays.
++// Returns whether the descriptor was changed. MVK_FIX_COLOR_ATTACHMENT_TYPES=0 disables it.
++// ponytail: only attachments with 32-bit components, and not dual-source blending. Others fail to compile as before.
++bool MVKGraphicsPipeline::matchFragmentOutputTypes(MTLRenderPipelineDescriptor* plDesc,
++												   const SPIRVToMSLConversionConfiguration& shaderConfig,
++												   const VkPipelineShaderStageCreateInfo* pFragmentSS,
++												   const std::string& compileError) {
++	static const bool enabled = mvkGetEnvVarNumber("MVK_FIX_COLOR_ATTACHMENT_TYPES", 1) != 0;
++	if ( !enabled || !pFragmentSS || compileError.find("is not compatible with a MTLPixelFormat") == std::string::npos ) { return false; }
++
++	std::vector<SPIRVOutputType> types(kMVKMaxColorAttachmentCount, SPIRVOutputType::Any);
++	for (uint32_t i = 0; i < kMVKMaxColorAttachmentCount; i++) {
++		switch (plDesc.colorAttachments[i].pixelFormat) {
++			case MTLPixelFormatR32Float: case MTLPixelFormatRG32Float: case MTLPixelFormatRGBA32Float: types[i] = SPIRVOutputType::Float; break;
++			case MTLPixelFormatR32Uint:	 case MTLPixelFormatRG32Uint:  case MTLPixelFormatRGBA32Uint:  types[i] = SPIRVOutputType::UInt;  break;
++			case MTLPixelFormatR32Sint:	 case MTLPixelFormatRG32Sint:  case MTLPixelFormatRGBA32Sint:  types[i] = SPIRVOutputType::Int;   break;
++			default: break;
++		}
++	}
++	auto code = _fragmentModule->getSPIRV();
++	if ( !changeFragmentOutputTypes(code, pFragmentSS->pName, types) ) { return false; }
++
++	MVKMTLFunction func = replaceShader(_fragmentModule, _ownsFragmentModule, code, shaderConfig, pFragmentSS, "Fragment");
++	if ( !func.getMTLFunction() ) { return false; }
++
++	reportWarning(VK_SUCCESS, "Fragment shader output does not match the type of its color attachment. Compiling the pipeline again with the bits of the output as the type of the attachment.");
++	plDesc.fragmentFunction = func.getMTLFunction();
++	return true;
++}
++
+ // Downstream change (not in upstream MoltenVK): size the tessellation scratch buffers by what the shaders really
+ // write, instead of the device maximum (4 x 124 components). The vertex output buffer must also hold what the tess
+ // control stage reads per vertex, so it takes the larger of the two. Sizes are rounded up to 16 bytes. An unknown or
+@@ -1131,8 +1206,16 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 		}
+ 	}
+ 
++	// Downstream change: once, because the outputs can be in conflict with each other.
++	SPIRVToMSLConversionConfiguration shaderConfig;		// Holds the configuration of the fragment shader after the descriptor is created
++	initShaderConversionConfig(shaderConfig, pCreateInfo, reflectData);
++	bool outputsMatched = false;
++	auto correctInterface = [&](MTLRenderPipelineDescriptor* plDesc, const std::string& compileError) {
++		return !outputsMatched && (outputsMatched = matchFragmentOutputTypes(plDesc, shaderConfig, pFragmentSS, compileError));
++	};
++
+ 	if (!isTessellationPipeline()) {
+-		MTLRenderPipelineDescriptor* plDesc = newMTLRenderPipelineDescriptor(pCreateInfo, reflectData, pVertexSS, pVertexFB, pFragmentSS, pFragmentFB);	// temp retain
++		MTLRenderPipelineDescriptor* plDesc = newMTLRenderPipelineDescriptor(pCreateInfo, reflectData, shaderConfig, pVertexSS, pVertexFB, pFragmentSS, pFragmentFB);	// temp retain
+ 		if (plDesc) {
+ 			auto viewMask = getRenderingCreateInfo(pCreateInfo)->viewMask;
+ 			if (mvkIsMultiview(viewMask)) {
+@@ -1149,19 +1232,19 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 				}
+ 				auto count = viewCounts.cbegin();
+ 				adjustVertexInputForMultiview(plDesc.vertexDescriptor, pCreateInfo->pVertexInputState, *count);
+-				getOrCompilePipeline(plDesc, _mtlPipelineState);
++				getOrCompilePipeline(plDesc, _mtlPipelineState, correctInterface);
+ 				if (viewCounts.size() > 1) {
+ 					_multiviewMTLPipelineStates[*count] = _mtlPipelineState;
+ 					uint32_t oldCount = *count++;
+ 					for (auto last = viewCounts.cend(); count != last; ++count) {
+ 						if (_multiviewMTLPipelineStates.count(*count)) { continue; }
+ 						adjustVertexInputForMultiview(plDesc.vertexDescriptor, pCreateInfo->pVertexInputState, *count, oldCount);
+-						getOrCompilePipeline(plDesc, _multiviewMTLPipelineStates[*count]);
++						getOrCompilePipeline(plDesc, _multiviewMTLPipelineStates[*count], correctInterface);
+ 						oldCount = *count;
+ 					}
+ 				}
+ 			} else {
+-				getOrCompilePipeline(plDesc, _mtlPipelineState);
++				getOrCompilePipeline(plDesc, _mtlPipelineState, correctInterface);
+ 			}
+ 			[plDesc release];																				// temp release
+ 		} else {
+@@ -1171,9 +1254,6 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 		// In this case, we need to create three render pipelines. But, the way Metal handles
+ 		// index buffers for compute stage-in means we have to create three pipelines for
+ 		// stage 1 (five pipelines in total).
+-		SPIRVToMSLConversionConfiguration shaderConfig;
+-		initShaderConversionConfig(shaderConfig, pCreateInfo, reflectData);
+-
+ 		MVKMTLFunction vtxFunctions[3] = {};
+ 		MTLComputePipelineDescriptor* vtxPLDesc = newMTLTessVertexStageDescriptor(pCreateInfo, reflectData, shaderConfig, pVertexSS, pVertexFB, pTessCtlSS, vtxFunctions);					// temp retained
+ 		MTLComputePipelineDescriptor* tcPLDesc = newMTLTessControlStageDescriptor(pCreateInfo, reflectData, shaderConfig, pTessCtlSS, pTessCtlFB, pVertexSS, pTessEvalSS);					// temp retained
+@@ -1181,7 +1261,7 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 		if (vtxPLDesc && tcPLDesc && rastPLDesc) {
+ 			if (compileTessVertexStageState(vtxPLDesc, vtxFunctions, pVertexFB)) {
+ 				if (compileTessControlStageState(tcPLDesc, pTessCtlFB)) {
+-					getOrCompilePipeline(rastPLDesc, _mtlPipelineState);
++					getOrCompilePipeline(rastPLDesc, _mtlPipelineState, correctInterface);
+ 				}
+ 			}
+ 		} else {
+@@ -1204,13 +1284,11 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ // It is the responsibility of the caller to release the returned descriptor.
+ MTLRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLRenderPipelineDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo,
+ 																				 const SPIRVTessReflectionData& reflectData,
++																				 SPIRVToMSLConversionConfiguration& shaderConfig,
+ 																				 const VkPipelineShaderStageCreateInfo* pVertexSS,
+ 																				 VkPipelineCreationFeedback* pVertexFB,
+ 																				 const VkPipelineShaderStageCreateInfo* pFragmentSS,
+ 																				 VkPipelineCreationFeedback* pFragmentFB) {
+-	SPIRVToMSLConversionConfiguration shaderConfig;
+-	initShaderConversionConfig(shaderConfig, pCreateInfo, reflectData);
+-
+ 	MTLRenderPipelineDescriptor* plDesc = [MTLRenderPipelineDescriptor new];	// retained
+ 
+ 	SPIRVShaderOutputs vtxOutputs;
+@@ -3109,7 +3187,7 @@ void serialize(Archive & archive, MVKCompressor<C>& comp) {
+ #pragma mark -
+ #pragma mark MVKRenderPipelineCompiler
+ 
+-id<MTLRenderPipelineState> MVKRenderPipelineCompiler::newMTLRenderPipelineState(MTLRenderPipelineDescriptor* mtlRPLDesc) {
++id<MTLRenderPipelineState> MVKRenderPipelineCompiler::newMTLRenderPipelineState(MTLRenderPipelineDescriptor* mtlRPLDesc, std::string* pErrorText) {
+ 	unique_lock<mutex> lock(_completionLock);
+ 
+ 	compile(lock, ^{
+@@ -3123,6 +3201,8 @@ void serialize(Archive & archive, MVKCompressor<C>& comp) {
+ 		}
+ 	});
+ 
++	if (pErrorText) { *pErrorText = (_isCompileDone && _compileError) ? _compileError.localizedDescription.UTF8String : ""; }
++
+ 	return [_mtlRenderPipelineState retain];
+ }
+ 
+diff --git a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.cpp b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.cpp
+index 51db8251..784c0fd5 100644
+--- a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.cpp
++++ b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.cpp
+@@ -21,6 +21,8 @@
+ #include <spirv.hpp>
+ #include <ostream>
+ #include <sstream>
++#include <map>
++#include <set>
+ 
+ #import <CoreFoundation/CFByteOrder.h>
+ 
+@@ -76,6 +78,46 @@ bool mvk::ensureSPIRVEndianness(vector<uint32_t>& spv) {
+ 	return false;		// Not SPIR-V, so don't convert
+ }
+ 
++// Downstream change: new SPIR-V code, and the types that it needs. A type must not be declared twice.
++namespace {
++struct SPIRVWriter {
++	vector<uint32_t> code;
++	vector<uint32_t> decls;					// Types and variables to insert before the first function
++	map<vector<uint32_t>, uint32_t> types;	// First word and operands to ID
++	uint32_t bound = 0;
++
++	static void add(vector<uint32_t>& dst, uint32_t op, const vector<uint32_t>& operands) {
++		dst.push_back(uint32_t(operands.size() + 1) << 16 | op);
++		dst.insert(dst.end(), operands.begin(), operands.end());
++	}
++
++	// Remembers a type that the code has.
++	void addExistingType(const uint32_t* words) {
++		vector<uint32_t> key(words, words + (*words >> 16));
++		key.erase(key.begin() + 1);
++		types.emplace(key, words[1]);
++	}
++
++	uint32_t getType(uint32_t op, vector<uint32_t> operands) {
++		vector<uint32_t> key(operands);
++		key.insert(key.begin(), uint32_t(operands.size() + 2) << 16 | op);
++		uint32_t& id = types[key];
++		if ( !id ) {
++			id = bound++;
++			operands.insert(operands.begin(), id);
++			add(decls, op, operands);
++		}
++		return id;
++	}
++
++	// Returns a 32-bit scalar or vector type.
++	uint32_t getNumericType(bool isFloat, bool isSigned, uint32_t width) {
++		uint32_t type = isFloat ? getType(spv::OpTypeFloat, {32}) : getType(spv::OpTypeInt, {32, isSigned});
++		return width > 1 ? getType(spv::OpTypeVector, {type, width}) : type;
++	}
++};
++}
++
+ // Optionally exclude including SPIRV-Tools components.
+ #ifdef MVK_EXCLUDE_SPIRV_TOOLS
+ 
+@@ -86,6 +128,8 @@ void mvk::logSPIRV(vector<uint32_t>& /*spirv*/, string& spvLog) {
+ 	spvLog.append("\n");
+ }
+ 
++bool mvk::changeFragmentOutputTypes(vector<uint32_t>&, const string&, const vector<SPIRVOutputType>&) { return false; }
++
+ #else
+ 
+ #include <spirv-tools/libspirv.h>
+@@ -119,4 +163,149 @@ void mvk::logSPIRV(vector<uint32_t>& spirv, string& spvLog) {
+ 	}
+ }
+ 
++namespace {
++struct OutputTypeChanger : SPIRVWriter {
++	struct Pointer { uint32_t type, componentType, componentPointerType; };	// The changed types
++
++	const string* entryName;
++	const vector<SPIRVOutputType>* typeAtLocation;
++	set<uint32_t> interface;					// Of the entry point
++	map<uint32_t, uint32_t> locations;			// ID to location
++	map<uint32_t, vector<uint32_t>> typeWords;	// ID to declaration
++	map<uint32_t, uint32_t> variables;			// ID to original type of the outputs to change
++	map<uint32_t, Pointer> pointers;			// ID to types of pointers to the outputs to change and their components
++
++	SPIRVOutputType getWantedType(uint32_t variable) {
++		auto loc = locations.find(variable);
++		return loc != locations.end() && loc->second < typeAtLocation->size() ? (*typeAtLocation)[loc->second] : SPIRVOutputType::Any;
++	}
++
++	// Returns the component type and width of a 32-bit scalar or vector type.
++	SPIRVOutputType getOutputType(uint32_t type, uint32_t& width) {
++		vector<uint32_t> words = typeWords[type];
++		width = 1;
++		if ( !words.empty() && (words[0] & 0xFFFF) == spv::OpTypeVector ) {
++			width = words[3];
++			words = typeWords[words[2]];
++		}
++		if (words.size() < 3 || words[2] != 32) { return SPIRVOutputType::Any; }
++		if ((words[0] & 0xFFFF) == spv::OpTypeFloat && words.size() == 3) { return SPIRVOutputType::Float; }
++		if ((words[0] & 0xFFFF) == spv::OpTypeInt) { return words[3] ? SPIRVOutputType::Int : SPIRVOutputType::UInt; }
++		return SPIRVOutputType::Any;
++	}
++
++	// Declares the outputs with their changed types.
++	void addChangedVariables() {
++		for (auto& var : variables) {
++			uint32_t width;
++			getOutputType(var.second, width);
++			auto wanted = getWantedType(var.first);
++			auto getWanted = [&](uint32_t width) { return getNumericType(wanted == SPIRVOutputType::Float, wanted == SPIRVOutputType::Int, width); };
++			Pointer ptr;
++			ptr.type = getWanted(width);
++			ptr.componentType = getWanted(1);
++			ptr.componentPointerType = getType(spv::OpTypePointer, {spv::StorageClassOutput, ptr.componentType});
++			add(decls, spv::OpVariable, {getType(spv::OpTypePointer, {spv::StorageClassOutput, ptr.type}), var.first, spv::StorageClassOutput});
++			pointers[var.first] = ptr;
++		}
++		code.insert(code.end(), decls.begin(), decls.end());
++		decls.clear();
++	}
++
++	// Returns whether the code can be changed.
++	bool addInstruction(const spv_parsed_instruction_t& inst) {
++		const uint32_t* w = inst.words;
++		auto find = [&](uint32_t id) { auto ptr = pointers.find(id); return ptr != pointers.end() ? &ptr->second : nullptr; };
++		switch (inst.opcode) {
++			case spv::OpEntryPoint:
++				if (w[1] == spv::ExecutionModelFragment && *entryName == (const char*)&w[3]) {
++					for (uint32_t i = 3; i < inst.num_operands; i++) { interface.insert(w[inst.operands[i].offset]); }
++				}
++				break;
++			case spv::OpDecorate:
++				if (w[2] == spv::DecorationLocation) { locations[w[1]] = w[3]; }
++				if (w[2] == spv::DecorationIndex && w[3]) { return false; }		// Dual-source
++				break;
++			case spv::OpTypeFloat:
++			case spv::OpTypeInt:
++			case spv::OpTypeVector:
++			case spv::OpTypePointer:
++				addExistingType(w);
++				typeWords[w[1]].assign(w, w + inst.num_words);
++				break;
++			case spv::OpVariable: {
++				const auto& pointerType = typeWords[w[1]];
++				if (w[3] != spv::StorageClassOutput || !interface.count(w[2]) || pointerType.size() != 4) { break; }
++				uint32_t width, type = pointerType[3];
++				auto wanted = getWantedType(w[2]), actual = getOutputType(type, width);
++				if (wanted == SPIRVOutputType::Any || actual == SPIRVOutputType::Any || actual == wanted) { break; }
++				variables[w[2]] = type;
++				return inst.num_words == 4;		// No initializer
++			}
++			case spv::OpFunction:
++				if (pointers.empty()) { addChangedVariables(); }
++				break;
++			case spv::OpLoad:
++				if (auto* ptr = find(w[3])) {
++					vector<uint32_t> load(w, w + inst.num_words);
++					load[1] = ptr->type;
++					load[2] = bound++;
++					code.insert(code.end(), load.begin(), load.end());
++					add(code, spv::OpBitcast, {w[1], w[2], load[2]});
++					return true;
++				}
++				break;
++			case spv::OpStore:
++				if (auto* ptr = find(w[1])) {
++					vector<uint32_t> store(w, w + inst.num_words);
++					store[2] = bound++;
++					add(code, spv::OpBitcast, {ptr->type, store[2], w[2]});
++					code.insert(code.end(), store.begin(), store.end());
++					return true;
++				}
++				break;
++			case spv::OpAccessChain:
++			case spv::OpInBoundsAccessChain:
++				if (auto* ptr = find(w[3])) {
++					if (inst.num_words != 5 || !ptr->componentPointerType) { return false; }
++					add(code, inst.opcode, {ptr->componentPointerType, w[2], w[3], w[4]});
++					pointers[w[2]] = { ptr->componentType, ptr->componentType, 0 };
++					return true;
++				}
++				break;
++			default:
++				break;
++		}
++		// Any other use of an output to change, or a component of it.
++		for (uint32_t i = 0; i < inst.num_operands; i++) {
++			uint32_t id = w[inst.operands[i].offset];
++			if (inst.operands[i].type == SPV_OPERAND_TYPE_ID && (variables.count(id) || pointers.count(id))) { return false; }
++		}
++		code.insert(code.end(), w, w + inst.num_words);
++		return true;
++	}
++};
++}
++
++bool mvk::changeFragmentOutputTypes(vector<uint32_t>& spv, const string& entryName, const vector<SPIRVOutputType>& typeAtLocation) {
++	if (spv.size() < 5) { return false; }
++
++	OutputTypeChanger changer;
++	changer.entryName = &entryName;
++	changer.typeAtLocation = &typeAtLocation;
++	changer.bound = spv[3];
++	changer.code.assign(spv.begin(), spv.begin() + 5);
++
++	spv_context context = spvContextCreate(SPV_ENV_UNIVERSAL_1_6);
++	spv_result_t result = spvBinaryParse(context, &changer, spv.data(), spv.size(), nullptr, [](void* chgr, const spv_parsed_instruction_t* inst) {
++		return ((OutputTypeChanger*)chgr)->addInstruction(*inst) ? SPV_SUCCESS : SPV_REQUESTED_TERMINATION;
++	}, nullptr);
++	spvContextDestroy(context);
++	if (result != SPV_SUCCESS || changer.variables.empty()) { return false; }
++
++	changer.code[3] = changer.bound;
++	spv.swap(changer.code);
++	return true;
++}
++
+ #endif
+diff --git a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.h b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.h
+index 40c22f01..7090678f 100644
+--- a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.h
++++ b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.h
+@@ -52,5 +52,16 @@ namespace mvk {
+ 	 */
+ 	bool ensureSPIRVEndianness(std::vector<uint32_t>& spv);
+ 
++	/** Downstream change: the type of the components of a fragment shader output. */
++	enum class SPIRVOutputType { Any, Float, UInt, Int };
++
++	/**
++	 * Downstream change: gives the 32-bit scalar and vector color outputs of the fragment entry point the component type that
++	 * is wanted at their location, if there is one. Values are converted where the code loads and stores the output, and keep
++	 * their bits. Returns false, with the code unchanged, if there is nothing to change, or if an output to change is used in
++	 * another way than by loads, stores and component access, or is initialized, or if the code has dual-source outputs.
++	 */
++	bool changeFragmentOutputTypes(std::vector<uint32_t>& spv, const std::string& entryName, const std::vector<SPIRVOutputType>& typeAtLocation);
++
+ }
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

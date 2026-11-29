@@ -9,7 +9,7 @@
 ## ベースラインと現在のパッチセット
 
 - 上流ベース：MoltenVK `main` の `5189f8de`（`v1.4.2-58-g5189f8de`）。[`base/moltenvk-main-5189f8de.json`](base/moltenvk-main-5189f8de.json) に固定しています。依存関係はその `ExternalRevisions` に従います
-- 現在のパッチセット：[`1.4.2-patched.2`](patchsets/1.4.2-patched.2/manifest.json)。パッチ 10 件。その Git タグが、下流で使われるビルドのソースの正式な記録です。バイナリの Release は提供しません。ID は上流の最新リリースを保持します。ソース自体のバージョン定数は 1.4.3 ですが、上流はまだリリースしていません
+- 現在のパッチセット：[`1.4.2-patched.3`](patchsets/1.4.2-patched.3/manifest.json)。パッチ 15 件。その Git タグが、下流で使われるビルドのソースの正式な記録です。バイナリの Release は提供しません。ID は上流の最新リリースを保持します。ソース自体のバージョン定数は 1.4.3 ですが、上流はまだリリースしていません
 - レビュー：[MAINTENANCE.md](MAINTENANCE.md#review-records) を参照してください
 
 ## リポジトリ構成
@@ -35,6 +35,9 @@
 - 動的レンダリングの開始前に indirect-count の引数を変換する
 - Metal が線形メモリで扱えない線形タイリングの 3D・ミップマップ・配列イメージを、`vkCreateImage` を失敗させる代わりに optimal タイリングで作成する
 - 保存済みシェーダーのコンパイルに失敗しても pipeline cache を保持し、`vkGetPipelineCacheData` が返したデータで `vkCreatePipelineCache` を失敗させない
+- 次の理由で Metal が拒否するパイプラインをコンパイルする：頂点シェーダーがパイプラインに記述のない属性を読む、フラグメント出力が 32 ビットのカラーアタッチメントの型と一致しない、またはフラグメントシェーダーが頂点シェーダーの書き込まない入力を読む
+- null パイプラインの描画と dispatch を、クラッシュする代わりにスキップする
+- pipeline cache データ用に保持するシェーダーソースを LZ4 で圧縮する
 
 ## 検証とビルド
 

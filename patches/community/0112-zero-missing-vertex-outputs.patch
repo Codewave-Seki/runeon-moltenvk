@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alexdremov <dremov.me@gmail.com>
+Date: Fri, 5 Jun 2026 23:52:12 +0200
+Subject: [PATCH] Write zero to fragment inputs that the vertex shader does not
+ write
+
+Metal fails to compile a pipeline whose fragment function reads an input
+that the vertex function does not write ("Fragment input(s) user(locnN)
+mismatching vertex shader output type(s) or not written by vertex
+shader"). Vulkan does not define the value, but applications do it.
+
+If Metal reports this error, add outputs that are initialized to zero at
+the missing locations to a copy of the SPIR-V of the vertex shader,
+convert it with the same configuration, and compile the pipeline again.
+The copy has its own shader module key, because its code is different,
+so no entry of the original module is changed in memory or in pipeline
+cache data. The fragment shader is not converted again.
+
+The setup of the vertex conversion configuration is moved into a
+function of its own, unchanged, so that both conversions use it.
+
+Adopted from https://github.com/DiAvisoo/MoltenVK-Detroit (commits
+de6b6e402e4f2dace40acebd521ce821d32bbdb5 and
+653c1d816c0bfb0fb88ce859c5f4d9c05229f841).
+
+Modifications: reimplemented. The source adds the fragment inputs to the
+conversion of every vertex shader, changes ANY32 to an explicit type for
+every stage, and needs KhronosGroup/SPIRV-Cross pull 2639. This leaves
+the conversion and SPIRV-Cross unchanged. A location that the vertex
+shader writes with another type still fails, as do pipelines with
+tessellation. MVK_FIX_MISSING_VERTEX_OUTPUTS=0 disables it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h    |  2 +
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm   | 71 ++++++++++++++++---
+ .../MoltenVKShaderConverter/SPIRVSupport.cpp  | 40 +++++++++++
+ .../MoltenVKShaderConverter/SPIRVSupport.h    |  8 +++
+ 4 files changed, 111 insertions(+), 10 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index b0df3504..5694c27f 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -350,6 +350,7 @@ protected:
+ 
+ 	id<MTLRenderPipelineState> getOrCompilePipeline(MTLRenderPipelineDescriptor* plDesc, id<MTLRenderPipelineState>& plState,
+ 													const std::function<bool(MTLRenderPipelineDescriptor*, const std::string&)>& correctInterface);
++	bool addMissingVertexOutputs(MTLRenderPipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, const VkPipelineShaderStageCreateInfo* pVertexSS, const VkPipelineShaderStageCreateInfo* pFragmentSS, const std::string& compileError);
+ 	bool matchFragmentOutputTypes(MTLRenderPipelineDescriptor* plDesc, const mvk::SPIRVToMSLConversionConfiguration& shaderConfig, const VkPipelineShaderStageCreateInfo* pFragmentSS, const std::string& compileError);
+ 	MVKMTLFunction replaceShader(MVKShaderModule*& shaderModule, bool& ownsModule, const std::vector<uint32_t>& code, mvk::SPIRVToMSLConversionConfiguration shaderConfig, const VkPipelineShaderStageCreateInfo* pShaderStage, const char* pStageName);
+     id<MTLComputePipelineState> getOrCompilePipeline(MTLComputePipelineDescriptor* plDesc, id<MTLComputePipelineState>& plState, const char* compilerType,
+@@ -362,6 +363,7 @@ protected:
+     void initMTLRenderPipelineState(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, VkPipelineCreationFeedback* pPipelineFB, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, const VkPipelineShaderStageCreateInfo* pTessCtlSS, VkPipelineCreationFeedback* pTessCtlFB, const VkPipelineShaderStageCreateInfo* pTessEvalSS, VkPipelineCreationFeedback* pTessEvalFB, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB);
+     void initShaderConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig, const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData);
+ 	void initReservedVertexAttributeBufferCount(const VkGraphicsPipelineCreateInfo* pCreateInfo);
++	void initVertexShaderConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig, const VkGraphicsPipelineCreateInfo* pCreateInfo, const VkPipelineShaderStageCreateInfo* pVertexSS);
+     void addVertexInputToShaderConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig, const VkGraphicsPipelineCreateInfo* pCreateInfo);
+     void addNextStageInputToShaderConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig, SPIRVShaderInputs& inputs);
+     void addPrevStageOutputToShaderConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig, SPIRVShaderOutputs& outputs);
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 7566735e..15f4b147 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1129,6 +1129,48 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 	return plState;
+ }
+ 
++// Downstream change: Metal fails to compile a pipeline whose fragment function reads an input that the vertex function does
++// not write. Vulkan does not define the value, so convert a copy of the vertex shader that also writes zero to the missing
++// locations. The copy is a different shader module to the shader caches, because its code is different, and the fragment
++// shader is not converted again. Returns whether the descriptor was changed. MVK_FIX_MISSING_VERTEX_OUTPUTS=0 disables it.
++// ponytail: only locations that the vertex shader does not write at all, as 32-bit types and without tessellation.
++// A location that it writes with another type fails to compile as before.
++bool MVKGraphicsPipeline::addMissingVertexOutputs(MTLRenderPipelineDescriptor* plDesc,
++												  const VkGraphicsPipelineCreateInfo* pCreateInfo,
++												  const SPIRVTessReflectionData& reflectData,
++												  const VkPipelineShaderStageCreateInfo* pVertexSS,
++												  const VkPipelineShaderStageCreateInfo* pFragmentSS,
++												  const std::string& compileError) {
++	static const bool enabled = mvkGetEnvVarNumber("MVK_FIX_MISSING_VERTEX_OUTPUTS", 1) != 0;
++	if ( !enabled || !pFragmentSS || isTessellationPipeline() || compileError.find("not written by vertex shader") == std::string::npos ) { return false; }
++
++	SPIRVShaderOutputs vtxOutputs;
++	SPIRVShaderInputs fragInputs;
++	std::string errorLog;
++	if ( !getShaderOutputs(_vertexModule->getSPIRV(), spv::ExecutionModelVertex, pVertexSS->pName, vtxOutputs, errorLog) ||
++		 !getShaderInputs(_fragmentModule->getSPIRV(), spv::ExecutionModelFragment, pFragmentSS->pName, fragInputs, errorLog) ) { return false; }
++
++	std::vector<SPIRVShaderInterfaceVariable> missing;
++	for (auto& fi : fragInputs) {
++		if (fi.builtin != spv::BuiltInMax || (fi.baseType != SPIRType::Float && fi.baseType != SPIRType::Int && fi.baseType != SPIRType::UInt)) { continue; }
++		if (std::none_of(vtxOutputs.begin(), vtxOutputs.end(), [&](const SPIRVShaderInterfaceVariable& vo) {
++			return vo.builtin == spv::BuiltInMax && vo.location == fi.location && vo.component == fi.component;
++		})) { missing.push_back(fi); }
++	}
++	auto code = _vertexModule->getSPIRV();
++	if (missing.empty() || !addZeroVertexOutputs(code, pVertexSS->pName, missing)) { return false; }
++
++	SPIRVToMSLConversionConfiguration shaderConfig;
++	initShaderConversionConfig(shaderConfig, pCreateInfo, reflectData);
++	initVertexShaderConversionConfig(shaderConfig, pCreateInfo, pVertexSS);
++	MVKMTLFunction func = replaceShader(_vertexModule, _ownsVertexModule, code, shaderConfig, pVertexSS, "Vertex");
++	if ( !func.getMTLFunction() ) { return false; }
++
++	reportWarning(VK_SUCCESS, "Fragment shader reads %u input(s) that the vertex shader does not write. Compiling the pipeline again with zero for them.", (uint32_t)missing.size());
++	plDesc.vertexFunction = func.getMTLFunction();
++	return true;
++}
++
+ // Must run after _isRasterizing and _dynamicState are populated
+ void MVKGraphicsPipeline::initSampleLocations(const VkGraphicsPipelineCreateInfo* pCreateInfo) {
+ 	// Must ignore allowed bad pMultisampleState pointer if rasterization disabled
+@@ -1206,12 +1248,13 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 		}
+ 	}
+ 
+-	// Downstream change: once, because the outputs can be in conflict with each other.
++	// Downstream change: once each, because what is left after a correction can fail with the same error.
+ 	SPIRVToMSLConversionConfiguration shaderConfig;		// Holds the configuration of the fragment shader after the descriptor is created
+ 	initShaderConversionConfig(shaderConfig, pCreateInfo, reflectData);
+-	bool outputsMatched = false;
++	bool outputsMatched = false, outputsAdded = false;
+ 	auto correctInterface = [&](MTLRenderPipelineDescriptor* plDesc, const std::string& compileError) {
+-		return !outputsMatched && (outputsMatched = matchFragmentOutputTypes(plDesc, shaderConfig, pFragmentSS, compileError));
++		return ((!outputsMatched && (outputsMatched = matchFragmentOutputTypes(plDesc, shaderConfig, pFragmentSS, compileError))) ||
++				(!outputsAdded && (outputsAdded = addMissingVertexOutputs(plDesc, pCreateInfo, reflectData, pVertexSS, pFragmentSS, compileError))));
+ 	};
+ 
+ 	if (!isTessellationPipeline()) {
+@@ -1568,13 +1611,11 @@ static void setDepthClipConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
+ 	return ::verifyImplicitBuffers(_stageResources[stage].implicitBuffers, stageNames[stage], _descriptorBufferCounts.stages[stage], this);
+ }
+ 
+-// Adds a vertex shader to the pipeline description.
+-bool MVKGraphicsPipeline::addVertexShaderToPipeline(MTLRenderPipelineDescriptor* plDesc,
+-													const VkGraphicsPipelineCreateInfo* pCreateInfo,
+-													SPIRVToMSLConversionConfiguration& shaderConfig,
+-													const VkPipelineShaderStageCreateInfo* pVertexSS,
+-													VkPipelineCreationFeedback* pVertexFB,
+-													const VkPipelineShaderStageCreateInfo*& pFragmentSS) {
++// Initializes the shader conversion config of a vertex shader of a pipeline without tessellation.
++// Downstream change: moved unchanged out of addVertexShaderToPipeline(), for addMissingVertexOutputs().
++void MVKGraphicsPipeline::initVertexShaderConversionConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
++														   const VkGraphicsPipelineCreateInfo* pCreateInfo,
++														   const VkPipelineShaderStageCreateInfo* pVertexSS) {
+ 	const auto& implicit = _stageResources[kMVKShaderStageVertex].implicitBuffers.ids;
+ 	shaderConfig.options.entryPointStage = spv::ExecutionModelVertex;
+ 	shaderConfig.options.entryPointName = pVertexSS->pName;
+@@ -1587,6 +1628,16 @@ static void setDepthClipConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
+ 	setEmulatedReversedDepthViewportConfig(shaderConfig, implicit, getPhysicalDevice()->shouldEmulateReversedDepthViewport());
+ 	setDepthClipConfig(shaderConfig, implicit, _isRasterizing && isPossibleBothDepthClipClamp(_dynamicStateFlags, _staticStateData, false));
+ 	addVertexInputToShaderConversionConfig(shaderConfig, pCreateInfo);
++}
++
++// Adds a vertex shader to the pipeline description.
++bool MVKGraphicsPipeline::addVertexShaderToPipeline(MTLRenderPipelineDescriptor* plDesc,
++													const VkGraphicsPipelineCreateInfo* pCreateInfo,
++													SPIRVToMSLConversionConfiguration& shaderConfig,
++													const VkPipelineShaderStageCreateInfo* pVertexSS,
++													VkPipelineCreationFeedback* pVertexFB,
++													const VkPipelineShaderStageCreateInfo*& pFragmentSS) {
++	initVertexShaderConversionConfig(shaderConfig, pCreateInfo, pVertexSS);
+ 
+ 	MVKMTLFunction func = getMTLFunction(shaderConfig, pVertexSS, pVertexFB, _vertexModule, "Vertex");
+ 	id<MTLFunction> mtlFunc = func.getMTLFunction();
+diff --git a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.cpp b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.cpp
+index 784c0fd5..d4a10e30 100644
+--- a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.cpp
++++ b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "SPIRVSupport.h"
++#include "SPIRVReflection.h"
+ #include "MVKStrings.h"
+ #include <spirv.hpp>
+ #include <ostream>
+@@ -118,6 +119,45 @@ struct SPIRVWriter {
+ };
+ }
+ 
++bool mvk::addZeroVertexOutputs(vector<uint32_t>& spv, const string& entryName, const vector<SPIRVShaderInterfaceVariable>& vars) {
++	if (spv.size() < 5) { return false; }
++
++	SPIRVWriter writer;
++	writer.bound = spv[3];
++	size_t entryPoint = 0, firstType = 0, firstFunc = 0;
++	for (size_t i = 5; i < spv.size(); ) {
++		uint32_t op = spv[i] & 0xFFFF, len = spv[i] >> 16;
++		if ( !len || i + len > spv.size() ) { return false; }
++		if (op == spv::OpEntryPoint && spv[i + 1] == spv::ExecutionModelVertex && entryName == (const char*)&spv[i + 3]) { entryPoint = i; }
++		if ( !firstType && op >= spv::OpTypeVoid && op <= spv::OpTypeForwardPointer ) { firstType = i; }
++		if (op == spv::OpTypeFloat || op == spv::OpTypeInt || op == spv::OpTypeVector) { writer.addExistingType(&spv[i]); }
++		if (op == spv::OpFunction) { firstFunc = i; break; }
++		i += len;
++	}
++	if ( !entryPoint || !firstType || !firstFunc ) { return false; }
++
++	vector<uint32_t> decorations, ids;
++	for (auto& var : vars) {
++		uint32_t type = writer.getNumericType(var.baseType == SPIRV_CROSS_NAMESPACE::SPIRType::Float, var.baseType == SPIRV_CROSS_NAMESPACE::SPIRType::Int, var.vecWidth);
++		uint32_t pointerType = writer.getType(spv::OpTypePointer, {spv::StorageClassOutput, type});
++		uint32_t zero = writer.bound++, id = writer.bound++;
++		writer.add(writer.decls, spv::OpConstantNull, {type, zero});
++		writer.add(writer.decls, spv::OpVariable, {pointerType, id, spv::StorageClassOutput, zero});
++		writer.add(decorations, spv::OpDecorate, {id, spv::DecorationLocation, var.location});
++		if (var.component) { writer.add(decorations, spv::OpDecorate, {id, spv::DecorationComponent, var.component}); }
++		ids.push_back(id);
++	}
++
++	// Insert from the back, so that the earlier positions stay valid.
++	spv[3] = writer.bound;
++	spv.insert(spv.begin() + firstFunc, writer.decls.begin(), writer.decls.end());
++	spv.insert(spv.begin() + firstType, decorations.begin(), decorations.end());
++	uint32_t entryLen = spv[entryPoint] >> 16;
++	spv[entryPoint] += uint32_t(ids.size()) << 16;
++	spv.insert(spv.begin() + entryPoint + entryLen, ids.begin(), ids.end());
++	return true;
++}
++
+ // Optionally exclude including SPIRV-Tools components.
+ #ifdef MVK_EXCLUDE_SPIRV_TOOLS
+ 
+diff --git a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.h b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.h
+index 7090678f..a9d7ac5b 100644
+--- a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.h
++++ b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.h
+@@ -63,5 +63,13 @@ namespace mvk {
+ 	 */
+ 	bool changeFragmentOutputTypes(std::vector<uint32_t>& spv, const std::string& entryName, const std::vector<SPIRVOutputType>& typeAtLocation);
+ 
++	struct SPIRVShaderInterfaceVariable;
++
++	/**
++	 * Downstream change: adds outputs that are initialized to zero, one per variable, to the vertex entry point.
++	 * The code of the shader is left as it is. Returns false, with the code unchanged, if the entry point is not found.
++	 */
++	bool addZeroVertexOutputs(std::vector<uint32_t>& spv, const std::string& entryName, const std::vector<SPIRVShaderInterfaceVariable>& vars);
++
+ }
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

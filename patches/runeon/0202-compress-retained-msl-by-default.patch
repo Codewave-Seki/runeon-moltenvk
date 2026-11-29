@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WIndFate <windfate@vip.qq.com>
+Date: Sun, 29 Nov 2026 17:00:00 +0900
+Subject: [PATCH] Compress retained MSL with LZ4 by default
+
+MoltenVK retains the MSL of every shader so that it can be written to
+pipeline cache data, without compression by default. With very many
+shaders this takes much memory, and makes the data that an application
+saves large.
+
+Set the default of MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM to LZ4, the
+fastest of the algorithms. Each entry of pipeline cache data records its
+own algorithm, so uncompressed data is still read. The environment
+variable set to 0 restores the base behaviour.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Docs/MoltenVK_Configuration_Parameters.md  | 2 +-
+ MoltenVK/MoltenVK/Utility/MVKEnvironment.h | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/Docs/MoltenVK_Configuration_Parameters.md b/Docs/MoltenVK_Configuration_Parameters.md
+index e48c1d97..373fb4e8 100644
+--- a/Docs/MoltenVK_Configuration_Parameters.md
++++ b/Docs/MoltenVK_Configuration_Parameters.md
+@@ -374,7 +374,7 @@ mark the `VkDevice` as lost, and subsequent use of that `VkDevice` will be reduc
+ - `3`: `LZ4`: Fastest performance. Largest compression size.
+ - `4`: `LZMA`: Slowest performance. Smallest compression size, particular with larger content.
+ 
+-##### Default: `0`
++##### Default: `3` (Downstream change: upstream defaults to `0`)
+ 
+ Controls the type of compression to use on the MSL source code that is stored in memory for use in a pipeline cache.
+ After being converted from SPIR-V, or loaded directly into a `VkShaderModule`, and then compiled into a `MTLLibrary`,
+diff --git a/MoltenVK/MoltenVK/Utility/MVKEnvironment.h b/MoltenVK/MoltenVK/Utility/MVKEnvironment.h
+index 09b214e5..1d30dac6 100644
+--- a/MoltenVK/MoltenVK/Utility/MVKEnvironment.h
++++ b/MoltenVK/MoltenVK/Utility/MVKEnvironment.h
+@@ -299,9 +299,9 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
+ #   define MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS    1
+ #endif
+ 
+-/** Compress MSL shader source code in a pipeline cache. Defaults to no compression. */
++/** Compress MSL shader source code in a pipeline cache. Downstream change: defaults to LZ4 instead of no compression. */
+ #ifndef MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM
+-#  	define MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM    MVK_CONFIG_COMPRESSION_ALGORITHM_NONE
++#  	define MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM    MVK_CONFIG_COMPRESSION_ALGORITHM_LZ4
+ #endif
+ 
+ /**
+-- 
+2.54.0 (Apple Git-157)
+

@@ -151,3 +151,79 @@ The written data has the input's size but not its byte order, because the cache 
 - `0201`: the failed entry stays in the cache, is written out again, and is compiled again on every load. A pipeline that uses it fails as it did when it was saved.
 - The SPIR-V to MSL conversion that writes an undeclared `gl_CullDistance` is a separate defect and is not fixed here.
 - Every stored entry is still compiled while `vkCreatePipelineCache()` runs; with this cache the whole probe took 224 seconds on each slice, almost all of it in that call.
+
+<a id="pipeline-interface-and-cache-20261129"></a>
+## PIPELINE-INTERFACE-AND-CACHE-20261129
+
+- Base: unchanged, `5189f8de86ec365860f63bf1da736815cfaea5cd`.
+- Patch set: `1.4.2-patched.3`, which keeps every patch of `1.4.2-patched.2`.
+- Source of `0110` and `0112`: [DiAvisoo/MoltenVK-Detroit](https://github.com/DiAvisoo/MoltenVK-Detroit) commits `d131e1c6`, `779b99c8`, `de6b6e40` and `653c1d81`, by squidbus and alexdremov, and [KhronosGroup/SPIRV-Cross pull 2639](https://github.com/KhronosGroup/SPIRV-Cross/pull/2639), open at the time of the review. `0202` to `0204` are Runeon changes.
+
+### Why
+
+Detroit: Become Human creates pipelines that Metal rejects, and the log of a local run names missing vertex attributes as the reason for 182 of them; the source reports the other two. The source repairs them in the conversion of every shader, which changes the shaders of pipelines that already compile and needs a modified SPIRV-Cross. Here nothing changes for a pipeline that Metal accepts.
+
+### Evidence
+
+Observed on an Apple M3 Max with macOS 27.0.1. Every Vulkan probe ran on the `arm64` slice and, under Rosetta 2, the `x86_64` slice, with the same results. "Base" is `1.4.2-patched.2`. The Vulkan probe is `tests/probe.cpp`, run by `tests/run.sh`. This is not a conformance statement.
+
+Metal alone, with `newRenderPipelineStateWithDescriptor`:
+
+- An attribute that is missing from the vertex descriptor fails if the function's `MTLVertexAttribute` is active, also if a function constant activates it, and succeeds if it is not active. Float, signed and unsigned attributes each need a format of their own kind.
+- A fragment output of another kind than the attachment format (float, signed or unsigned) fails, also with an empty write mask. A pipeline without that attachment format, or a fragment function without that output, succeeds.
+- A fragment input that the vertex function does not write, or writes with another kind or vector length, fails if the fragment function uses it, and succeeds if it does not.
+
+Through Vulkan, drawing a full-screen triangle to a 64 by 64 attachment and reading it back:
+
+| Case | Base | `1.4.2-patched.3` |
+|---|---|---|
+| Vertex shader reads a float4 attribute that is not described, with another attribute described | `VK_ERROR_INITIALIZATION_FAILED` | Created; the value reads as zero in every pixel |
+| The same with uint4 and int4 attributes, and with no vertex input state | `VK_ERROR_INITIALIZATION_FAILED` | Created; zero in every pixel |
+| Such a pipeline and a valid one drawn in turn, with all four draw commands | Not possible | Correct pixels |
+| Float output to `R32`, `R32G32` and `R32G32B32A32` attachments of type `UINT` or `SINT`, uint and int output to `SFLOAT`, and int and uint output to the other one | `VK_ERROR_INITIALIZATION_FAILED` | Created; the bits of every pixel equal those of the same shader drawn to the format of its own type. The values differ for each pixel and include NaNs and denormals |
+| Such an output that is written by component, in a branch, before an early return or a discard, read back, relaxed precision, scalar, or shared with a second entry point | `VK_ERROR_INITIALIZATION_FAILED` | Created; equal bits |
+| Such an output beside a valid one and beside another of these, in the first of two subpasses, with a sample mask output, with write mask 0 and one component, and in a tessellation pipeline | `VK_ERROR_INITIALIZATION_FAILED` | Created; equal bits |
+| Float output to `R32_UINT` with 4 samples | `VK_ERROR_INITIALIZATION_FAILED` | Created and drawn; the samples were not read |
+| Uint output to `R32_SFLOAT` with blending, and with 4 samples and a resolve | `VK_ERROR_INITIALIZATION_FAILED` | Created; the bits equal those of the same bits as a float output |
+| A float and a uint output at one location, components 0 and 1, to `R32G32_SFLOAT` and `R32G32_SINT` | `VK_ERROR_INITIALIZATION_FAILED` | Created; equal bits |
+| A float output to `R32_UINT` beside one to `R8G8B8A8_UINT` | `VK_ERROR_INITIALIZATION_FAILED` | The same, after one more compile |
+| Dual-source outputs, and an output that is an array, has an initializer or is written with `OpCopyMemory`, to `R32_UINT` | `VK_ERROR_INITIALIZATION_FAILED` | The same, without another compile |
+| Float output to `R8G8B8A8_UINT` | `VK_ERROR_INITIALIZATION_FAILED` | The same |
+| Fragment shader reads a float4, a uint2 and a float with `Component` 2 that the vertex shader does not write | `VK_ERROR_INITIALIZATION_FAILED` | Created; zero in every pixel |
+| Fragment shader reads a location with another type than the vertex shader writes | `VK_ERROR_INITIALIZATION_FAILED` | The same |
+| The three causes in one pipeline | `VK_ERROR_INITIALIZATION_FAILED` | Created; expected pixels |
+| Each switch set to 0 | | `VK_ERROR_INITIALIZATION_FAILED` again |
+| A null pipeline bound and used by four draw commands and two dispatch commands, alone, before and after a valid pipeline | `SIGSEGV` while recording | No crash; the draws of the valid pipeline are correct |
+
+- With `MTL_DEBUG_LAYER=1`, and with `MTL_SHADER_VALIDATION=1` as well, every case above runs without an assertion. An earlier draft of `0204` changed the format of the attachment in the pipeline descriptor instead of the type of the output, and asserted when the pipeline was set, because the texture keeps its format; the probe ends there with that draft.
+- `0204`: `spirv-val` of the pinned SPIRV-Tools, built for Vulkan 1.1 and 1.3, accepts every corrected shader, and for 1.2 and 1.3 also with the shaders declared as SPIR-V 1.5.
+- Pipelines that already compile, with a probe that is not committed: 40 pipelines were created with compression off. The pipeline cache data of the base and of the patched build have the same size (36,988 bytes) and differ only in the 4 bytes of the `pipelineCacheUUID` that follow the build, on both slices, so every MSL shader is byte-identical. When the three repairs use the same modules and the same cache first, every shader of the valid pipelines is in the data unchanged beside the corrected ones, and the pipelines that use the original modules draw as before. In a new process that reads the data and must not convert a shader, all of them are created again, with equal bits.
+- `0202`: the same 40 pipelines give 36,988 bytes uncompressed and 30,385 (`arm64`) or 30,053 bytes (`x86_64`) with LZ4; these shaders are very small. Both forms are read back by a process with either setting, and the data written again has the size of the input. Memory use and the time that compression takes were not measured.
+- `0202`, in one Vulkan game, Detroit: Become Human, with the environment variable set to 3: the pipeline cache of 99,453 pipelines and 31,051 shader libraries was saved as 1,039,057,605 bytes, with 1,733,305,441 bytes of MSL stored as 526,954,185. Without compression the same data is about 2.09 GiB, calculated from these sizes, which is more than macOS accepts in one write (`INT_MAX` bytes). An earlier start without compression left a file of 0 bytes and stayed in the saving phase; with compression saving completed. The size and the result of that failed write were not recorded, so the cause is inferred.
+- `0110`, in the log of the start with compression, with a build without the patch: 182 pipelines failed because of a missing vertex attribute, 46 for `in_color(3)` and 136 for `in_vfMsBindPosePosition(12)`.
+
+Not verified: any game with these patches; `0110` and `0112` with tessellation; multiview, input attachment or alpha-to-coverage use of a changed color attachment; a shader of a game changed by `0204`; GPUs other than the one above; a 32-bit program; whether an Apple update keeps the error texts. If they change, `0112` and `0204` stop acting and the pipelines fail as in the base.
+
+### Taken
+
+| Patch | Author | Source | Behaviour | Modifications |
+|---|---|---|---|---|
+| `0110` | squidbus | `d131e1c6`, part of `779b99c8` | Active vertex attributes that are not described read zeros that are bound for each draw | Reimplemented on the reflection of the compiled function; the source changes the conversion of every vertex shader, uses one format for every type, and reads an existing vertex buffer or an unbound slot |
+| `0112` | alexdremov | `de6b6e40`, `653c1d81` | After this compile error, a copy of the vertex shader with zero outputs at the missing locations is used, once | Reimplemented on the SPIR-V of the vertex shader; the source changes the interface formats of every stage and needs SPIRV-Cross pull 2639 |
+| `0202` | WIndFate | Runeon | Retained MSL is compressed with LZ4 by default | Not applicable |
+| `0203` | WIndFate | Runeon | Draws and dispatches of a null pipeline are skipped | Not applicable |
+| `0204` | WIndFate | Runeon | After this compile error, a copy of the fragment shader whose outputs have the type of their 32-bit attachment and keep their bits is used, once | Not applicable |
+
+### Left out
+
+- The fragment output part of `779b99c8` (alexdremov): `0204` treats the same failure, and the idea that the pipeline should still be created comes from there. The source changes the attachment format of the pipeline, which Metal does not allow for a texture that keeps its format. Nothing of it is left in `0204`, which is therefore a Runeon patch.
+- A Metal shader cache directory per Wine program: evaluated, and left out because it takes effect only if Vulkan is loaded before the process first uses Metal, which a program that shows a window first does not do.
+- SPIRV-Cross pull 2639: `0112` does not need it.
+- `75b2e473` (pipeline cache saving), the shader library export, and the swapchain changes of the source: other behaviours, not reviewed for this patch set.
+- The `vkCmdDraw` draw index change in `779b99c8`: not part of these behaviours.
+
+### Known residuals
+
+- `0110`: if the buffer slot is taken by a descriptor, the pipeline fails as before. The vertex stage of a tessellation pipeline is a compute kernel and is not covered.
+- `0204`: only attachments with 32-bit components, and scalar or vector outputs that are loaded, stored or accessed by component; not dual-source blending or a build with `MVK_EXCLUDE_SPIRV_TOOLS`. A pipeline with one conflict that is left fails after one more compile.
+- `0112`: a location that the vertex shader writes with another type still fails; so do 16-bit inputs and tessellation pipelines. As with `0204`, the failed compile is repeated on every start, before the corrected one.

@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WIndFate <windfate@vip.qq.com>
+Date: Sun, 29 Nov 2026 17:00:00 +0900
+Subject: [PATCH] Skip draws and dispatches of a null pipeline
+
+vkCreateGraphicsPipelines() returns a null handle for a pipeline that
+fails to compile. An application that ignores the failure binds it, and
+MoltenVK crashes in MVKCmdBindGraphicsPipeline::isTessellationPipeline()
+while recording. Binding a null pipeline is invalid usage, but the
+failure comes from a limit of Metal that the application does not
+expect.
+
+Record the bind, leave no pipeline bound, and skip the draws and
+dispatches until another pipeline is bound. It has no environment
+switch: it acts only where the base crashes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm         | 2 ++
+ MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm             | 4 ++++
+ MoltenVK/MoltenVK/Commands/MVKCmdPipeline.mm         | 2 +-
+ MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm       | 4 +++-
+ MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm | 2 ++
+ 5 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm
+index 5992362e..4a767744 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm
+@@ -43,6 +43,7 @@
+ }
+ 
+ void MVKCmdDispatch::encode(MVKCommandEncoder* cmdEncoder) {
++	if ( !cmdEncoder->getComputePipeline() ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
+ 	MTLRegion mtlThreadgroupCount = MTLRegionMake3D(_baseGroupX, _baseGroupY, _baseGroupZ, _groupCountX, _groupCountY, _groupCountZ);
+ 	cmdEncoder->finalizeDispatchState();	// Ensure all updated state has been submitted to Metal
+ 	id<MTLComputeCommandEncoder> mtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDispatch);
+@@ -69,6 +70,7 @@
+ }
+ 
+ void MVKCmdDispatchIndirect::encode(MVKCommandEncoder* cmdEncoder) {
++	if ( !cmdEncoder->getComputePipeline() ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
+ 	cmdEncoder->endComputeEncoderForIndirectArgs();	// Downstream change: see MVKCommandEncoder
+     cmdEncoder->finalizeDispatchState();	// Ensure all updated state has been submitted to Metal
+     [cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDispatch) dispatchThreadgroupsWithIndirectBuffer: _mtlIndirectBuffer
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index 593fd5d3..a04e47c4 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -173,6 +173,7 @@
+ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
+ 
+ 	if (_vertexCount == 0 || _instanceCount == 0) { return; }	// Nothing to do.
++	if ( !cmdEncoder->getGraphicsPipeline() ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
+ 
+ 	cmdEncoder->restartMetalRenderPassIfNeeded();
+ 
+@@ -447,6 +448,7 @@
+ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
+ 
+ 	if (_indexCount == 0 || _instanceCount == 0) { return; }	// Nothing to do.
++	if ( !cmdEncoder->getGraphicsPipeline() ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
+ 
+ 	cmdEncoder->restartMetalRenderPassIfNeeded();
+ 
+@@ -932,6 +934,7 @@ static void bindIndirectZeroDivisorVertexBuffers(MVKCommandEncoder* cmdEncoder,
+ }
+ 
+ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
++	if ( !cmdEncoder->getGraphicsPipeline() ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
+ 
+ 	cmdEncoder->restartMetalRenderPassIfNeeded();
+ 	id<MTLBuffer> indirectBuffer = _mtlIndirectBuffer;
+@@ -1305,6 +1308,7 @@ static void bindIndirectZeroDivisorVertexBuffers(MVKCommandEncoder* cmdEncoder,
+ }
+ 
+ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibbOrig) {
++	if ( !cmdEncoder->getGraphicsPipeline() ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
+ 
+ 	id<MTLBuffer> indirectBuffer = _mtlIndirectBuffer;
+ 	VkDeviceSize indirectBufferOffset = _mtlIndirectBufferOffset;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdPipeline.mm b/MoltenVK/MoltenVK/Commands/MVKCmdPipeline.mm
+index e9cc9436..94b9f200 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdPipeline.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdPipeline.mm
+@@ -287,7 +287,7 @@
+ }
+ 
+ bool MVKCmdBindGraphicsPipeline::isTessellationPipeline() {
+-	return ((MVKGraphicsPipeline*)_pipeline)->isTessellationPipeline();
++	return _pipeline && ((MVKGraphicsPipeline*)_pipeline)->isTessellationPipeline();	// Downstream change: see MVKCommandEncoder::bindPipeline()
+ }
+ 
+ 
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+index f6fd837b..049183e0 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -909,11 +909,13 @@ static MVKBarrierStage commandUseToBarrierStage(MVKCommandUse use) {
+ 	return mvkFB ? mvkFB->getLayerCount() : 0;
+ }
+ 
++// Downstream change: an app that ignores a pipeline creation failure binds a null pipeline.
++// Keep it bound as null, so that the draws and dispatches that use it are skipped.
+ void MVKCommandEncoder::bindPipeline(VkPipelineBindPoint pipelineBindPoint, MVKPipeline* pipeline) {
+     switch (pipelineBindPoint) {
+         case VK_PIPELINE_BIND_POINT_GRAPHICS:
+             _state.bindGraphicsPipeline(static_cast<MVKGraphicsPipeline*>(pipeline));
+-            static_cast<MVKGraphicsPipeline*>(pipeline)->wasBound(this);
++            if (pipeline) { static_cast<MVKGraphicsPipeline*>(pipeline)->wasBound(this); }
+             break;
+ 
+         case VK_PIPELINE_BIND_POINT_COMPUTE:
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index 0696c6b7..3cbaa326 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -1770,6 +1770,7 @@ static void invalidateImplicitBuffer(MVKCommandEncoderState& state, VkPipelineBi
+ void MVKCommandEncoderState::bindGraphicsPipeline(MVKGraphicsPipeline* pipeline) {
+ 	_mtlGraphics.changePipeline(_vkGraphics._pipeline, pipeline);
+ 	_vkGraphics._pipeline = pipeline;
++	if ( !pipeline ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
+ 	MVKPipelineLayout* layout = pipeline->getLayout();
+ 	if (_vkGraphics._layout != layout) {
+ 		if (!_vkGraphics._layout || _vkGraphics._layout->getPushConstantsLength() < layout->getPushConstantsLength()) {
+@@ -1782,6 +1783,7 @@ static void invalidateImplicitBuffer(MVKCommandEncoderState& state, VkPipelineBi
+ 
+ void MVKCommandEncoderState::bindComputePipeline(MVKComputePipeline* pipeline) {
+ 	_vkCompute._pipeline = pipeline;
++	if ( !pipeline ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
+ 	MVKPipelineLayout* layout = pipeline->getLayout();
+ 	if (_vkCompute._layout != layout) {
+ 		if (!_vkCompute._layout || _vkCompute._layout->getPushConstantsLength() < layout->getPushConstantsLength()) {
+-- 
+2.54.0 (Apple Git-157)
+

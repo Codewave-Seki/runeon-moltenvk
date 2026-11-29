@@ -9,13 +9,14 @@ This repository carries a patch series on a pinned MoltenVK commit. What may ent
 | [BASE-MAIN-5189F8DE-20261106](docs/upstream-reviews.md#base-main-5189f8de-20261106) | New base on upstream `main` `5189f8de`, and the first community fixes | `1.4.2-patched.1` |
 | [LINEAR-TILING-FALLBACK-20261110](docs/upstream-reviews.md#linear-tiling-fallback-20261110) | KhronosGroup/MoltenVK pull 2825: linear-tiled 3D, mipmapped and array images created with optimal tiling | `1.4.2-patched.2` |
 | [PIPELINE-CACHE-STORED-COMPILE-FAILURE-20261110](docs/upstream-reviews.md#pipeline-cache-stored-compile-failure-20261110) | Runeon fix: a stored shader library that fails to compile no longer fails `vkCreatePipelineCache` | `1.4.2-patched.2` |
+| [PIPELINE-INTERFACE-AND-CACHE-20261129](docs/upstream-reviews.md#pipeline-interface-and-cache-20261129) | Pipelines that Metal rejects for a stage interface, null pipelines, and LZ4 for retained MSL | `1.4.2-patched.3` |
 
 ## Gates for entering a patch set
 
 - For a fix from a fork, record the source URL and full commit SHAs, and keep the original author.
 - Apply with `git am` and no conflict; describe any adaptation in the commit message.
 - Build for `x86_64` and `arm64` with `scripts/build.sh`.
-- Run a before-and-after probe for every behaviour a small program can observe. Say plainly what only a game or only reading the code can show.
+- Run a before-and-after probe for every behaviour a small program can observe. `tests/run.sh <dylib>` holds the probes for `0110`, `0112` and `0202` to `0204`; extend it rather than starting another one. Say plainly what only a game or only reading the code can show.
 
 ## Environment switches
 
@@ -30,12 +31,17 @@ Each is read once per process, and each restores the base behaviour of its patch
 | `MVK_PERF_ICOUNT_MAX_DRAWS` | `256` | Initial cap on Metal draws per indirect-count command with a `maxDrawCount` above 1024. `0`, a negative value or an unparsable one disables the cap and its counter. Each raise logs one MoltenVK warning | `0107` |
 | `MVK_PERF_HOIST_INDIRECT_COUNT` | `1` | `0`: every indirect-count draw converts in place, restarting the render pass | `0108` |
 | `MVK_CONFIG_LINEAR_TILING_FALLBACK` | `1` | `0`: `vkCreateImage` fails with `VK_ERROR_FEATURE_NOT_PRESENT` for a linear-tiled 3D, mipmapped or array image. Upstream proposes this name with default `0`; the default is the downstream change | `0109` |
+| `MVK_FIX_MISSING_VERTEX_ATTRIBUTES` | `1` | `0`: a pipeline fails to compile if the vertex shader reads an attribute that it does not describe | `0110` |
+| `MVK_FIX_COLOR_ATTACHMENT_TYPES` | `1` | `0`: a pipeline fails to compile if a fragment output does not match the type of its color attachment | `0204` |
+| `MVK_FIX_MISSING_VERTEX_OUTPUTS` | `1` | `0`: a pipeline fails to compile if the fragment shader reads an input that the vertex shader does not write | `0112` |
+| `MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM` | `3` | `0`: retained MSL is not compressed, as in the base. The name and the other values are upstream's; the default is the downstream change | `0202` |
 
 Documented exceptions to one switch per behaviour change:
 
 - `0101` has no switch: to isolate the change, build without the patch.
 - The draw clamp in `0102` has no switch: it acts only where the base writes past its buffers.
 - `0201` has no switch: it acts only where the base fails `vkCreatePipelineCache`.
+- `0203` has no switch: it acts only where the base crashes.
 
 ## Patch notes
 
@@ -45,6 +51,7 @@ Documented exceptions to one switch per behaviour change:
 - Immediate encoding: following commands are not recorded yet when dynamic rendering begins, so `0108` has no effect and draws convert in place.
 - A second device: `0107` keeps one process-wide counter bound to the first device with a capped command. Other devices get no cap.
 - Linear images created with optimal tiling: host access to such an image under `0109` does not follow the linear layout; see [the review record](docs/upstream-reviews.md#linear-tiling-fallback-20261110).
+- Pipeline compile errors: `0112` and `0204` act after a failed compile, which stays in the log and is followed by a warning that the pipeline is compiled again.
 
 ## Release policy
 

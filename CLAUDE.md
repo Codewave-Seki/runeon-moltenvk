@@ -25,6 +25,7 @@ Everything here is public: patched-MoltenVK content only, no private information
 | `patches/runeon/02NN-<slug>.patch` | Fixes written for Runeon |
 | `docs/upstream-reviews.md` | Review records |
 | `scripts/` | Bash tools; all load `scripts/common.sh` |
+| `tests/` | `probe.cpp`, a Vulkan probe of any `libMoltenVK.dylib`, and `run.sh`, which builds and runs it |
 | `.githooks/commit-msg` | Rejects commit messages that are not English |
 
 Scripts use the newest patch set unless `MOLTENVK_PATCHSET_DEFINITION=patchsets/<id>` selects another. CI runs the static check for every patch set and the integration check for the newest.
@@ -76,7 +77,7 @@ scripts/static-check.sh
 scripts/integration-check.sh "$(scripts/fetch-source.sh)"
 ```
 
-These checks prove that the series applies and produces the recorded tree, nothing more. `scripts/build.sh` proves it compiles for both architectures.
+These checks prove that the series applies and produces the recorded tree, nothing more. `scripts/build.sh` proves it compiles for both architectures. `tests/run.sh` then checks, on this machine's GPU, the behaviours that the probe covers.
 
 - Say what was not verified. A fix checked only by code review, or a probe that did not reproduce the defect, is reported as such.
 - Without local evidence a cause is a hypothesis.

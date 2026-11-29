@@ -47,7 +47,7 @@ while IFS= read -r relative_patch; do
   fi
 done < <(series_paths)
 
-for shell_script in scripts/*.sh .githooks/*; do
+for shell_script in scripts/*.sh tests/*.sh .githooks/*; do
   bash -n "$shell_script"
 done
 

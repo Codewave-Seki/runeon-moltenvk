@@ -12,4 +12,10 @@ This clones the pinned base into `.work/source/`, makes a patched clone in `.wor
 .work/build/<patch-set-id>/Package/Release/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib
 ```
 
+Then run the probe, which needs a Metal device, on that dylib or on another one:
+
+```bash
+tests/run.sh [path to libMoltenVK.dylib]
+```
+
 An existing `External/build` is reused. Remove `.work/build/<patch-set-id>` to start again. Select another patch set with `MOLTENVK_PATCHSET_DEFINITION=patchsets/<id>`.

@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: squidbus <175574877+squidbus@users.noreply.github.com>
+Date: Tue, 2 Jun 2026 18:14:45 -0700
+Subject: [PATCH] Read zero from vertex attributes that the pipeline does not
+ describe
+
+Metal fails to compile a pipeline whose vertex function reads an
+attribute that is missing from the vertex descriptor ("Vertex attribute
+in_x(N) is missing from the vertex descriptor"). Vulkan does not allow
+it, but applications do it.
+
+After the descriptor is built, add the attributes that the compiled
+function marks as active and the descriptor lacks. They read 16 bytes of
+zeros through a constant-step layout in a buffer slot of their own,
+which the vertex stage does not use otherwise and which is bound with
+the vertex buffers of each draw. Attributes that the application
+describes, the shader conversion and the shader caches are unchanged.
+Metal accepts a missing attribute that is not active, so this acts only
+where the pipeline cannot compile.
+
+Adopted from https://github.com/DiAvisoo/MoltenVK-Detroit (commits
+d131e1c6df643b29f88fbd13d225cd32257916d6 and the vertex input part of
+779b99c8922c5f1775fde6dc92f8f621dcc29587).
+
+Modifications: reimplemented. The source adds shader inputs to the
+conversion of every vertex shader, gives every missing attribute one
+format, and reads an existing vertex buffer or an unbound slot. This
+uses the reflection of the compiled function, a format of the right
+type, and bound zeros. MVK_FIX_MISSING_VERTEX_ATTRIBUTES=0 disables it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Commands/MVKCommandEncoderState.mm        |  5 ++
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h    |  4 ++
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm   | 46 +++++++++++++++++++
+ 3 files changed, 55 insertions(+)
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index 199172a0..0696c6b7 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -1474,6 +1474,11 @@ static bool shouldEmulateReversedDepthViewport(const MVKPhysicalDevice* physical
+ 	} else {
+ 		bindVulkanGraphicsToMetalGraphics(encoder, mvkEncoder, vk, vkShared, *this, pipeline, kMVKShaderStageVertex,   MVKMetalGraphicsStage::Vertex);
+ 		bindVertexBuffers(encoder, vk, _exists.vertex(), _bindings.vertex(), MVKVertexBufferBinder::Vertex());
++		// Downstream change: see MVKGraphicsPipeline::addMissingVertexAttributes()
++		if (uint32_t idx = pipeline->getZeroVertexBufferIndex()) {
++			static constexpr uint32_t zeros[4] = {};
++			bindVertexBytes(encoder, zeros, sizeof(zeros), idx);
++		}
+ 	}
+ 	bindVulkanGraphicsToMetalGraphics(encoder, mvkEncoder, vk, vkShared, *this, pipeline, kMVKShaderStageFragment, MVKMetalGraphicsStage::Fragment);
+ 	mvkEncoder.getState().mtlShared()._useResource.bindAndResetGraphics(encoder);
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index bd03d7ae..73b0f599 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -328,6 +328,8 @@ public:
+ 	const MVKStaticBitSet<kMVKMaxBufferCount>& getVkVertexBuffers() const { return _vkVertexBuffers; }
+ 	/** Returns a list of the vertex buffers used by this pipeline by Metal buffer ID */
+ 	const MVKStaticBitSet<kMVKMaxBufferCount>& getMtlVertexBuffers() const { return _mtlVertexBuffers; }
++	/** Downstream change: the Metal vertex buffer index of the zero data read by attributes the app did not describe, or 0 if there are none. */
++	uint32_t getZeroVertexBufferIndex() const { return _zeroVertexBufferIndex; }
+ 	const VkViewport* getViewports() const { return _viewports; }
+ 	const VkRect2D* getScissors() const { return _scissors; }
+ 	const MTLSamplePosition* getSampleLocations() const { return _sampleLocations; }
+@@ -370,6 +372,7 @@ protected:
+     bool addFragmentShaderToPipeline(MTLRenderPipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, SPIRVShaderOutputs& prevOutput, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB);
+ 	template<class T>
+ 	bool addVertexInputToPipeline(T* inputDesc, const VkPipelineVertexInputStateCreateInfo* pVI, const mvk::SPIRVToMSLConversionConfiguration& shaderConfig);
++	void addMissingVertexAttributes(MTLRenderPipelineDescriptor* plDesc);
+ 	void adjustVertexInputForMultiview(MTLVertexDescriptor* inputDesc, const VkPipelineVertexInputStateCreateInfo* pVI, uint32_t viewCount, uint32_t oldViewCount = 1);
+     void addTessellationToPipeline(MTLRenderPipelineDescriptor* plDesc, const mvk::SPIRVTessReflectionData& reflectData, const VkPipelineTessellationStateCreateInfo* pTS);
+     void addFragmentOutputToPipeline(MTLRenderPipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo);
+@@ -400,6 +403,7 @@ protected:
+ 	std::unordered_map<uint32_t, id<MTLRenderPipelineState>> _multiviewMTLPipelineStates;
+ 	MVKStaticBitSet<kMVKMaxBufferCount> _vkVertexBuffers;
+ 	MVKStaticBitSet<kMVKMaxBufferCount> _mtlVertexBuffers;
++	uint32_t _zeroVertexBufferIndex = 0;	// Downstream change: 0 = none. Metal vertex buffers are assigned from the last index down
+ 	MVKPipelineStageResourceInfo _stageResources[kMVKShaderStageFragment + 1] = {};
+ 
+ 	id<MTLComputePipelineState> _mtlTessVertexStageState = nil;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index e64d6555..98b3068c 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1226,6 +1226,7 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 	// Vertex input
+ 	// This needs to happen before compiling the fragment shader, or we'll lose information on vertex attributes.
+ 	if (!addVertexInputToPipeline(plDesc.vertexDescriptor, pCreateInfo->pVertexInputState, shaderConfig)) { return nil; }
++	addMissingVertexAttributes(plDesc);
+ 
+ 	// Fragment shader - only add if rasterization is enabled
+ 	if (!addFragmentShaderToPipeline(plDesc, pCreateInfo, shaderConfig, vtxOutputs, pFragmentSS, pFragmentFB)) { return nil; }
+@@ -1878,6 +1879,51 @@ static void setDepthClipConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
+ 	return true;
+ }
+ 
++// Downstream change: Metal fails to compile a pipeline whose vertex function reads an attribute that is missing from the
++// vertex descriptor. Vulkan does not define the value, so describe the attribute as 16 bytes of zeros, which are bound at
++// draw time, and leave described attributes alone. Metal accepts a missing attribute that the function does not read, which
++// is not active, so this acts only where the pipeline cannot compile. MVK_FIX_MISSING_VERTEX_ATTRIBUTES=0 disables it.
++void MVKGraphicsPipeline::addMissingVertexAttributes(MTLRenderPipelineDescriptor* plDesc) {
++	static const bool enabled = mvkGetEnvVarNumber("MVK_FIX_MISSING_VERTEX_ATTRIBUTES", 1) != 0;
++	if ( !enabled ) { return; }
++
++	for (MTLVertexAttribute* va in plDesc.vertexFunction.vertexAttributes) {
++		auto* vaDesc = plDesc.vertexDescriptor.attributes[va.attributeIndex];
++		if ( !va.active || vaDesc.format != MTLVertexFormatInvalid ) { continue; }
++
++		// Offset 6 from the vertex buffers is the one that the vertex stage does not use for an implicit buffer.
++		// ponytail: if it is taken by a descriptor, the pipeline fails to compile as before.
++		uint32_t idx = getImplicitBufferIndex(kMVKShaderStageVertex, 6);
++		if (idx < max<uint32_t>(_descriptorBufferCounts.stages[kMVKShaderStageVertex], 1) || idx >= kMVKMaxBufferCount) { return; }
++
++		// Metal converts between sizes and vector lengths, but not between float, signed and unsigned.
++		switch (va.attributeType) {
++			case MTLDataTypeInt:	case MTLDataTypeInt2:	 case MTLDataTypeInt3:	  case MTLDataTypeInt4:
++			case MTLDataTypeShort:	case MTLDataTypeShort2:	 case MTLDataTypeShort3:  case MTLDataTypeShort4:
++			case MTLDataTypeChar:	case MTLDataTypeChar2:	 case MTLDataTypeChar3:	  case MTLDataTypeChar4:
++				vaDesc.format = MTLVertexFormatInt4;
++				break;
++			case MTLDataTypeUInt:	case MTLDataTypeUInt2:	 case MTLDataTypeUInt3:	  case MTLDataTypeUInt4:
++			case MTLDataTypeUShort:	case MTLDataTypeUShort2: case MTLDataTypeUShort3: case MTLDataTypeUShort4:
++			case MTLDataTypeUChar:	case MTLDataTypeUChar2:	 case MTLDataTypeUChar3:  case MTLDataTypeUChar4:
++				vaDesc.format = MTLVertexFormatUInt4;
++				break;
++			default:
++				vaDesc.format = MTLVertexFormatFloat4;
++				break;
++		}
++		vaDesc.bufferIndex = idx;
++		vaDesc.offset = 0;
++
++		auto* vbDesc = plDesc.vertexDescriptor.layouts[idx];
++		vbDesc.stride = 16;
++		vbDesc.stepFunction = MTLVertexStepFunctionConstant;
++		vbDesc.stepRate = 0;
++		_zeroVertexBufferIndex = idx;
++		MVKLogInfo("Vertex shader reads attribute %lu, which the pipeline does not describe. It will read zero.", (unsigned long)va.attributeIndex);
++	}
++}
++
+ // Adjusts step rates for per-instance vertex buffers based on the number of views to be drawn.
+ void MVKGraphicsPipeline::adjustVertexInputForMultiview(MTLVertexDescriptor* inputDesc, const VkPipelineVertexInputStateCreateInfo* pVI, uint32_t viewCount, uint32_t oldViewCount) {
+ 	uint32_t vbCnt = pVI->vertexBindingDescriptionCount;
+-- 
+2.54.0 (Apple Git-157)
+
