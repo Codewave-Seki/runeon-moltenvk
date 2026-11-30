@@ -59,6 +59,8 @@ for arch in arm64 x86_64; do
   run "compile stored shaders on first use" "$probe" "$dylib" defer "$out/lz4"
   run "read a cache saved before use" "$probe" "$dylib" read "$out/lz4.saved"
   run "read a cache merged before use" "$probe" "$dylib" read "$out/lz4.merged"
+  run "compile stored shaders on several threads" MallocPreScribble=1 MallocScribble=1 "$probe" "$dylib" parallel "$out/lz4"
+  run "macro-specialized stored shaders on several threads, API and shader validation" MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1 "$probe" "$dylib" macro
   run "destroy a cache read and never used" MallocPreScribble=1 MallocScribble=1 "$probe" "$dylib" destroy "$out/lz4"
   run "a stored shader that fails to compile" MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM=0 "$probe" "$dylib" fail
 done

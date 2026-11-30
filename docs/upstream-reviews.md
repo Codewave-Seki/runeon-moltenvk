@@ -307,3 +307,68 @@ Not verified: the game with a `1.4.2-patched.5` build; that cache data of other 
 ### Known residuals
 
 - `0206`: the identifier changes only by hand. A patch that changes what is written, its keys or the MSL, without changing it, lets an older cache be read with a different meaning; `MAINTENANCE.md` records the call for every patch.
+
+<a id="pipeline-cache-parallel-first-use-20261130"></a>
+## PIPELINE-CACHE-PARALLEL-FIRST-USE-20261130
+
+- Base: unchanged, `5189f8de86ec365860f63bf1da736815cfaea5cd`.
+- Patch set: `1.4.2-patched.6`, which keeps every patch of `1.4.2-patched.5` and adds `0207`.
+- Source: none. `0207` is a Runeon fix written for this series. Its design follows [KhronosGroup/MoltenVK pull 2901](https://github.com/KhronosGroup/MoltenVK/pull/2901), open and not reviewed upstream, from which no code is taken.
+
+### Why
+
+With `0205`, a stored shader library compiles when a pipeline first finds it, inside `MVKShaderLibraryCache::getShaderLibrary()`, while `MVKPipelineCache::getShaderLibrary()` holds the lock of the cache. Detroit: Become Human creates pipelines from about 38 threads with one shared cache. In a maintainer's run with a valid Vulkan cache and an empty Metal shader cache, stack samples showed 28 to 29 of those threads waiting for that lock while one compiled; the game compiled about 4 libraries a second and its screen stayed black for minutes on entering a scene. With Metal's shader cache filled, starts were not affected.
+
+### Evidence
+
+Observed on an Apple M3 Max with macOS 27.0.1, with `tests/run.sh` on the `arm64` slice and, under Rosetta 2, the `x86_64` slice. Each probe process uses an empty Metal shader cache directory of its own. This is not a conformance statement.
+
+`parallel` reads the probe's cache data, which `write` now fills with 48 extra pipelines whose fragment shaders differ only in a constant, and creates those pipelines from 8 threads. MoltenVK's performance statistics give the number of MSL compiles and the sum of their durations; that sum over the time of the whole step is the mean number of compiles at once, which cannot exceed 1 when they run one at a time. A second run in the same Metal shader cache directory took 3 ms of compiles instead of 178, so the first run compiles cold.
+
+| Check | `1.4.2-patched.5` | `1.4.2-patched.6` |
+|---|---|---|
+| 48 pipelines from stored shaders on 8 threads: compiles, conversions | 49 (48 fragment, 1 shared vertex), none | The same |
+| Their compiles at once (`arm64`, then `x86_64`) | 0.97, 0.96: 175 ms of compiles in 180 ms | 3.50, 3.07, and 2.97 to 3.64 over ten more runs: about 260 ms of compiles in 75 to 86 ms |
+| Pixels of each of the 48 pipelines against the same pipeline without a cache | Equal | Equal |
+| Data written after those compiles | Same size; another cache read from it creates all 48 without a conversion | The same |
+| Copies merged from a cache read and not used, created on 8 threads, then every cache destroyed, with `MallocScribble=1` | Each compiles once, no crash | The same |
+| A stored library whose MSL is broken, its pipeline created on 8 threads at once from a new cache | Every pipeline fails; the library compiles once | The same |
+| A merged copy of a library that is not compiled yet | Compiles once there, no conversion, the same pixels | The same |
+| Probe cache data written, with and without LZ4 | Same bytes in both builds (47,359 and 52,524) | |
+
+Against `1.4.2-patched.5`, `tests/run.sh` fails only "their compiles run at the same time", on both slices; every other check passes in both builds.
+
+`macro` uses a fragment shader whose specialization constant sizes an array, which SPIRV-Cross turns into a macro, so each value compiles a variant of the library. It runs with Metal's API and shader validation. From cache data read in the same process, 8 threads that ask for one value compile 3 libraries (vertex, fragment, the variant); 8 threads that ask for two new values compile 2; copies merged into another cache, after the source cache is destroyed, compile 3. Each of the 8 pipelines of every step draws its own value in every pixel, and nothing is converted. A scratch `1.4.2-patched.6` build without the lock of the variant map compiled 10, 8 and 9 to 10 libraries in those steps, in each of 5 runs, so the check fails without it. `1.4.2-patched.5`, which has no lock there, as upstream, compiled 9, 8 and 9 in one run and fails the check too.
+
+A scratch harness, not kept in the repository, linked the MoltenVK objects of each build statically to reach the library compile path: it read the game's 1.04 GB cache (27,788 shader modules, 31,172 libraries; the Vulkan data starts at byte 284 of the game's file) from a read-only clone, took the first 300 libraries in the order of the cache, and had 24 threads ask for each of them twice, in a fixed shuffled order, through `MVKShaderLibraryCache::getShaderLibrary()` under the cache lock and then `MVKShaderLibrary::getMTLFunction()`, as `MVKShaderModule::getMTLFunction()` does, with an empty Metal shader cache. It measured the library compile path, not pipelines of the game.
+
+| `arm64`, 300 libraries, 600 requests | `1.4.2-patched.5` | `1.4.2-patched.6` |
+|---|---|---|
+| `vkCreatePipelineCache()` | 834 ms | 841 ms |
+| 24 threads | 64.5 s, 300 compiles, 1.00 at once | 6.0 s, 300 compiles, 21.5 at once |
+| 16 threads | | 6.0 s, 300 compiles, 14.8 at once |
+| Libraries compiled, failed, functions not created, configuration result | 300, 0, 0, `VK_SUCCESS` | The same |
+
+A compile takes about 215 ms alone and about 430 ms with 24 at once, so the speed-up is about 11 times, not 24.
+
+In a maintainer's acceptance run of the game with a valid Vulkan cache and an empty Metal shader cache, a build with this patch took about 1 minute of loading and about 1 minute of black screen before the picture, against more than 10 minutes before; a restart reused the Metal shader cache, and a start with a filled one was unchanged.
+
+Not verified: the game beyond that run; a failed compile on many threads in the game.
+
+### Taken
+
+| Patch | Author | Source | Behaviour | Modifications |
+|---|---|---|---|---|
+| `0207` | WIndFate | Runeon | A stored library compiles in `MVKShaderLibrary::getMTLFunction()`, after the lock of the cache is released, under a lock of the library that a thread takes and then checks the pending flag again, so each library compiles once and different ones compile at the same time. The pending flag is atomic. The macro-specialized variants of a library are found, compiled and added under the same lock of the library, so each compiles once. The configuration result of an object is atomic and set by a compare-exchange from `VK_SUCCESS`, since failed compiles report to the cache from several threads. Everything else of `0205` stays: a failed compile is final, `FAIL_ON_PIPELINE_COMPILE_REQUIRED` gets `VK_PIPELINE_COMPILE_REQUIRED` for a pending library, merge copies are pending, the cache hit bit needs a library, the compile time is in the stage feedback, and the data written is unchanged | Not applicable |
+
+Differences from pull 2901: a library whose compile failed is not retired and converted again, because `0205` keeps a failure final; the copy constructor takes no lock, because `0205` copies only the compressed MSL and the conversion results, which never change once a library is in a cache; a library is compiled before a macro-specialized variant is made from it, as in `0205`. Not taken: [pull 2905](https://github.com/KhronosGroup/MoltenVK/pull/2905), which converts new libraries outside the lock; a library that is not in the cache is still converted and compiled under it. [Pull 2853](https://github.com/KhronosGroup/MoltenVK/pull/2853) (closed) fixes a double delete of the specialization variants by the copy constructor; `0205` already removed that copy, and `operator=` neither copies them nor has a caller. That pull also locks the variant map with a lock of its own; `0207` uses the lock of the library for it.
+
+Lifetime: a library leaves its cache only when the cache is destroyed, since pipelines and merges only add entries, and a merge into a cache is synchronized by the application or, with `VK_PIPELINE_CACHE_CREATE_INTERNALLY_SYNCHRONIZED_MERGE_BIT_KHR`, by the lock of the cache. `vkDestroyPipelineCache()` must not run while a pipeline is created with the cache, so a library outlives a compile that runs without that lock, as it already outlives the rest of `getMTLFunction()`. Writing the cache and merge copies read only data that the compile does not change. Caches created with `VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT` take no cache lock, as before.
+
+Wrong pictures: reports on pulls 2901 and 2905 describe a blown-out picture in a few runs of one application, cause unknown, once also with neither variant compiling concurrently. In `0207`, a library compiles the same MSL with the same options, which come from its stored conversion results and a new `MTLCompileOptions` for each compile, whichever thread compiles it, and a thread uses the library only after the compile that stored it. The probe compares the pixels of all 48 concurrently compiled pipelines with the same pipelines without a cache on both slices, and the draw probes run with Metal's API and shader validation. That shows no wrong output in those cases; it does not explain or exclude the reports.
+
+### Known residuals
+
+- `0207`: a library that is not in the cache is converted and compiled under the lock of the cache, as upstream does, so pipelines whose shaders are new still wait for each other.
+- `0207`: a thread that waits for another thread's compile of the same library adds that wait to its stage feedback duration.
+- `0207`: the lock of the variant map closes a race of upstream, where `MVKShaderLibrary::getMTLFunction()` runs without the lock of the cache and two threads that specialize one library at once could both add a variant. `macro` in `tests/run.sh` checks it. A variant compiles under the lock of its library, so other variants of the same library wait for it.

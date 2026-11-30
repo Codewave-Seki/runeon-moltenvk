@@ -12,13 +12,14 @@ This repository carries a patch series on a pinned MoltenVK commit. What may ent
 | [PIPELINE-INTERFACE-AND-CACHE-20261129](docs/upstream-reviews.md#pipeline-interface-and-cache-20261129) | Pipelines that Metal rejects for a stage interface, null pipelines, and LZ4 for retained MSL | `1.4.2-patched.3` |
 | [PIPELINE-CACHE-COMPILE-ON-FIRST-USE-20261129](docs/upstream-reviews.md#pipeline-cache-compile-on-first-use-20261129) | Runeon fix: shader libraries read from pipeline cache data compile when a pipeline first uses them | `1.4.2-patched.4` |
 | [PIPELINE-CACHE-IDENTITY-20261130](docs/upstream-reviews.md#pipeline-cache-identity-20261130) | Runeon fix: a fixed cache-compatibility identifier in `pipelineCacheUUID` instead of the Git revision | `1.4.2-patched.5` |
+| [PIPELINE-CACHE-PARALLEL-FIRST-USE-20261130](docs/upstream-reviews.md#pipeline-cache-parallel-first-use-20261130) | Runeon fix: shader libraries read from pipeline cache data compile outside the cache lock, so different ones compile at the same time | `1.4.2-patched.6` |
 
 ## Gates for entering a patch set
 
 - For a fix from a fork, record the source URL and full commit SHAs, and keep the original author.
 - Apply with `git am` and no conflict; describe any adaptation in the commit message.
 - Build for `x86_64` and `arm64` with `scripts/build.sh`.
-- Run a before-and-after probe for every behaviour a small program can observe. `tests/run.sh <dylib>` holds the probes for `0110`, `0112` and `0202` to `0206`; extend it rather than starting another one. Say plainly what only a game or only reading the code can show.
+- Run a before-and-after probe for every behaviour a small program can observe. `tests/run.sh <dylib>` holds the probes for `0110`, `0112` and `0202` to `0207`; extend it rather than starting another one. Say plainly what only a game or only reading the code can show.
 
 ## Environment switches
 
@@ -46,6 +47,7 @@ Documented exceptions to one switch per behaviour change:
 - `0203` has no switch: it acts only where the base crashes.
 - `0205` has no switch: to isolate the change, build without the patch.
 - `0206` has no switch: to isolate the change, build without the patch.
+- `0207` has no switch: to isolate the change, build without the patch.
 
 ## Patch notes
 
@@ -75,6 +77,7 @@ The current value, `0x5BA049B7`, is the revision word that `1.4.2-patched.3` wro
 - `0203` keep: command encoding of a null pipeline; no cache data is involved.
 - `0204` keep: a corrected fragment shader is a new module with its own key and MSL, added beside the original entries, which do not change. Reading data saved without `0204` makes the corrected pipeline convert once. It entered with `1.4.2-patched.3`, which the value covers either way.
 - `0205` keep: compile timing, the lock, feedback bits and merge copies. The writer is unchanged; cache data written by `1.4.2-patched.3` and `1.4.2-patched.4` for the probe differs only in the identifier.
+- `0207` keep: only which lock a stored library and a specialization variant compile under, and an atomic configuration result; nothing written, keyed or converted changes. Cache data written for the probe by `1.4.2-patched.5` and `1.4.2-patched.6` is the same bytes, with and without compression, and `1.4.2-patched.6` reads the data of `1.4.2-patched.5` without a conversion.
 
 ## Release policy
 

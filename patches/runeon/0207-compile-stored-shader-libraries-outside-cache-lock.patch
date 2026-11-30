@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WIndFate <windfate@vip.qq.com>
+Date: Mon, 30 Nov 2026 18:00:00 +0900
+Subject: [PATCH] Compile stored shader libraries outside the pipeline cache
+ lock
+
+With 0205, a shader library read from pipeline cache data compiles when
+a pipeline first finds it, inside MVKShaderLibraryCache::
+getShaderLibrary(), while MVKPipelineCache::getShaderLibrary() holds
+the lock of the cache. An application that creates pipelines on many
+threads with one shared cache therefore compiles them one at a time:
+Detroit: Become Human, with about 38 such threads, showed 28 of them
+waiting on that lock while one compiled, and with a valid Vulkan cache
+but an empty Metal shader cache it compiled about 4 libraries a second
+and showed a black screen for minutes on entering a scene.
+
+A pending library now compiles in MVKShaderLibrary::getMTLFunction(),
+which MVKShaderModule calls after the lock of the cache is released,
+under a lock of the library itself. A thread that finds the library
+still pending takes that lock and checks again, so each library
+compiles once, other threads that need it wait for that compile, and
+different libraries compile at the same time. The pending flag is
+atomic: it is read under the lock of the cache for
+VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT and written
+outside it. It is cleared after the MTLLibrary is stored, so a thread
+that reads it as clear sees the library.
+
+The compile reads only the compressed MSL and the conversion results,
+which never change once the library is in a cache; writing the cache
+data and merge copies read only those. A library leaves its cache only
+when the cache is destroyed, and vkDestroyPipelineCache() must not run
+while a pipeline is created with that cache, so the library outlives a
+compile that runs without the lock of the cache, as it already
+outlives the rest of getMTLFunction(). Caches created with
+VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT take no cache
+lock, as before, and the library lock is uncontended there.
+
+getMTLFunction() also finds or compiles the macro-specialized variants
+of a library in a map of that library, which threads that share the
+library reach at once, without the lock of the cache, as upstream
+already does. The map is now used under the same lock of the library,
+so each variant compiles and is added once.
+
+A failed compile reports its error through the configuration result
+of the pipeline cache, now from several threads at once. That result
+is now atomic and set with a compare-exchange from VK_SUCCESS, so the
+first error is kept.
+
+Everything else stays as in 0205: a failed compile is final for that
+library, a pipeline that must not compile gets
+VK_PIPELINE_COMPILE_REQUIRED for a pending library, merge copies are
+pending, the cache hit bit needs a library, the compile time is added
+to the stage feedback, and the data written is unchanged. A library
+that is not in the cache is still converted and compiled under the
+lock of the cache.
+
+The design follows KhronosGroup/MoltenVK pull 2901 (open), which also
+compiles in getMTLFunction() under a lock of the library, and makes
+the configuration result atomic. Unlike that pull, a failed library is
+not retired and converted again, the copy constructor needs no lock
+because 0205 already copies only data that never changes, and macro
+specialization still compiles the library first, as in 0205.
+
+This is a Runeon downstream fix, written for this patch series. It
+has no environment switch: building without the patch restores the
+behaviour of 0205.
+---
+ .../MoltenVK/GPUObjects/MVKShaderModule.h     |  4 +-
+ .../MoltenVK/GPUObjects/MVKShaderModule.mm    | 41 +++++++++++--------
+ MoltenVK/MoltenVK/Utility/MVKBaseObject.h     |  7 +++-
+ 3 files changed, 33 insertions(+), 19 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
+index 65e1f2c7..bf67968a 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
+@@ -160,7 +160,9 @@ protected:
+ 	/** When true, representing a library created with source, but never specialized */
+ 	bool _maySpecializeWithMacro;
+ 	/** Downstream change: read from pipeline cache data, or copied by a merge, and not compiled yet. False with a nil _mtlLibrary is a failed compile. */
+-	bool _isCompilePending = false;
++	std::atomic<bool> _isCompilePending{false};
++	/** Downstream change: held while a pending library or a specialization variant compiles, so that each compiles once */
++	std::mutex _compileLock;
+ 	/** Can only be populated when _maySpecializeWithMacro is true */
+ 	std::map<std::vector<std::pair<uint32_t, MVKShaderMacroValue>>, MVKShaderLibrary *> _specializationVariants;
+ };
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
+index c208cd4e..676a7ce9 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
+@@ -73,6 +73,14 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 												VkPipelineCreationFeedback* pShaderFeedback,
+ 												MVKShaderModule* shaderModule) {
+ 
++	// Downstream change: a library read from pipeline cache data compiles here, outside the lock of its cache, so
++	// that pipelines which share the cache compile different libraries at once. The time is stage feedback.
++	if (_isCompilePending) {
++		uint64_t compileStart = pShaderFeedback ? mvkGetTimestamp() : 0;
++		compilePendingLibrary();
++		if (pShaderFeedback) { pShaderFeedback->duration += mvkGetElapsedNanoseconds(compileStart); }
++	}
++
+ 	if ( !_mtlLibrary ) { return MVKMTLFunctionNull; }
+ 
+ 	id<MTLLibrary> lib = _mtlLibrary;
+@@ -98,6 +106,9 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 		if (!spec_list.empty()) {
+ 			// Sort the specialization list before it is used as a key to index the variants
+ 			std::sort(spec_list.begin(), spec_list.end());
++			// Downstream change: pipelines that share this library run here at once, without the lock of its cache, so
++			// each variant is looked up, compiled and added under the lock of this library, once.
++			lock_guard<mutex> lock(_compileLock);
+ 			auto entry = _specializationVariants.find(spec_list);
+ 			if (entry != _specializationVariants.end()) {
+ 				lib = entry->second->_mtlLibrary;
+@@ -232,13 +243,20 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 	compileLibrary(msl, specializationMacroDef);
+ }
+ 
+-// Downstream change: compiles a library that was read from pipeline cache data. The caller holds the lock of the
+-// cache that owns this library, so it compiles once. A failed compile leaves a nil _mtlLibrary and is not repeated.
++// Downstream change: compiles a library that was read from pipeline cache data, once: other threads that need it
++// wait for that compile here. A failed compile leaves a nil _mtlLibrary and is not repeated. It runs without the lock
++// of the cache, and reads only the compressed MSL and the results, which nothing changes once the library is in a
++// cache, and which are all that writing the cache and merge copies read. A library leaves its cache only when the
++// cache is destroyed: pipelines and merges only add entries. vkDestroyPipelineCache() must not run while a pipeline
++// is created with the cache, so a library outlives its compile here, as it outlives the rest of getMTLFunction(),
++// which upstream also calls without that lock.
+ void MVKShaderLibrary::compilePendingLibrary() {
++	lock_guard<mutex> lock(_compileLock);
++	if ( !_isCompilePending ) { return; }
+ 	string msl;
+ 	decompressMSL(msl);
+ 	compileLibrary(msl);
+-	_isCompilePending = false;
++	_isCompilePending = false;	// After _mtlLibrary is set, which a thread that reads false then sees
+ }
+ 
+ void MVKShaderLibrary::compileLibrary(const string& msl,
+@@ -342,19 +360,10 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 	bool wasAdded = false;
+ 	MVKShaderLibrary* shLib = findShaderLibrary(pShaderConfig, pShaderFeedback, startTime);
+ 
+-	// Downstream change: a library read from pipeline cache data is compiled here, under the lock that the caller
+-	// holds for this cache, so concurrent pipelines compile it once. A pipeline that must not compile gets none.
+-	// ponytail: the compile holds the cache lock, as adding a new library does; other pipelines that use this
+-	// cache wait for it.
+-	if (shLib && shLib->_isCompilePending) {
+-		if (pipeline->shouldFailOnPipelineCompileRequired()) {
+-			shLib = nullptr;
+-		} else {
+-			uint64_t compileStart = pShaderFeedback ? mvkGetTimestamp() : 0;
+-			shLib->compilePendingLibrary();
+-			if (pShaderFeedback) { pShaderFeedback->duration += mvkGetElapsedNanoseconds(compileStart); }
+-		}
+-	}
++	// Downstream change: a library read from pipeline cache data compiles when getMTLFunction() first needs it,
++	// after the caller releases the lock of this cache. A pipeline that must not compile gets none.
++	// ponytail: a library that is not in the cache is still converted and compiled under that lock, as upstream does.
++	if (shLib && shLib->_isCompilePending && pipeline->shouldFailOnPipelineCompileRequired()) { shLib = nullptr; }
+ 
+ 	if ( !shLib && !pipeline->shouldFailOnPipelineCompileRequired() ) {
+ 		SPIRVToMSLConversionResult conversionResult;
+diff --git a/MoltenVK/MoltenVK/Utility/MVKBaseObject.h b/MoltenVK/MoltenVK/Utility/MVKBaseObject.h
+index d9e04de1..611f94c9 100644
+--- a/MoltenVK/MoltenVK/Utility/MVKBaseObject.h
++++ b/MoltenVK/MoltenVK/Utility/MVKBaseObject.h
+@@ -200,7 +200,10 @@ public:
+ 
+ 	/** If the existing configuration result is VK_SUCCESS, it is set to the specified value. */
+ 	void setConfigurationResult(VkResult vkResult) {
+-		if (_configurationResult == VK_SUCCESS) { _configurationResult = vkResult; }
++		// Downstream change: shader libraries read from pipeline cache data compile on several threads at once and
++		// report a failed compile here, on the pipeline cache.
++		VkResult expected = VK_SUCCESS;
++		_configurationResult.compare_exchange_strong(expected, vkResult);
+ 	}
+ 
+ 	/** Returns whether the configuration was successful. */
+@@ -210,7 +213,7 @@ public:
+ 	void clearConfigurationResult() { _configurationResult = VK_SUCCESS; }
+ 
+ protected:
+-	VkResult _configurationResult = VK_SUCCESS;
++	std::atomic<VkResult> _configurationResult{VK_SUCCESS};	// Downstream change: see setConfigurationResult()
+ };
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+

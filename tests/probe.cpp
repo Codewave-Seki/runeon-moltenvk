@@ -1,6 +1,6 @@
 // Before-and-after probe of the patches that a small program can observe. Loads a libMoltenVK.dylib directly.
 // usage: probe <dylib> draw | off | null | write <cache file> | read <cache file> | defer <cache file> | fail | destroy <cache file>
-//        | identity <cache file>
+//        | identity <cache file> | parallel <cache file> | macro
 // PROBE_METAL_SHADER_CACHE selects the directory of Metal's shader cache, which must exist.
 // Prints PASS or FAIL per check; the exit code is 0 only if every check passed. See run.sh.
 
@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -56,6 +57,7 @@ static Stats stats() {
 	return s;
 }
 static uint32_t compiles() { return stats().mslCompile.count; }		// MSL compiled into a MTLLibrary
+static double compileTime() { Stats s = stats(); return s.mslCompile.average * s.mslCompile.count; }	// In milliseconds
 static uint32_t conversions() { return stats().spirvToMSL.count; }	// SPIR-V converted to MSL
 
 static void check(const string& name, bool ok) {
@@ -72,7 +74,7 @@ static vector<uint32_t> assemble(const string& text) {
 		{"OpCapability", {17, 0}}, {"OpMemoryModel", {14, 0}}, {"OpEntryPoint", {15, 0}}, {"OpExecutionMode", {16, 0}}, {"OpDecorate", {71, 0}},
 		{"OpMemberDecorate", {72, 0}}, {"OpTypeVoid", {19, 1}}, {"OpTypeBool", {20, 1}}, {"OpTypeInt", {21, 1}}, {"OpTypeFloat", {22, 1}},
 		{"OpTypeVector", {23, 1}}, {"OpTypeArray", {28, 1}}, {"OpTypeStruct", {30, 1}}, {"OpTypePointer", {32, 1}}, {"OpTypeFunction", {33, 1}},
-		{"OpConstant", {43, 2}}, {"OpConstantComposite", {44, 2}}, {"OpConstantNull", {46, 2}}, {"OpFunction", {54, 2}}, {"OpFunctionParameter", {55, 2}},
+		{"OpConstant", {43, 2}}, {"OpSpecConstant", {50, 2}}, {"OpConstantComposite", {44, 2}}, {"OpConstantNull", {46, 2}}, {"OpFunction", {54, 2}}, {"OpFunctionParameter", {55, 2}},
 		{"OpFunctionEnd", {56, 0}}, {"OpFunctionCall", {57, 2}}, {"OpVariable", {59, 2}}, {"OpLoad", {61, 2}}, {"OpStore", {62, 0}}, {"OpCopyMemory", {63, 0}},
 		{"OpAccessChain", {65, 2}}, {"OpCompositeConstruct", {80, 2}}, {"OpCompositeExtract", {81, 2}}, {"OpConvertFToU", {109, 2}},
 		{"OpConvertUToF", {112, 2}}, {"OpConvertSToF", {111, 2}}, {"OpBitcast", {124, 2}}, {"OpFNegate", {127, 2}}, {"OpFAdd", {129, 2}},
@@ -83,7 +85,7 @@ static vector<uint32_t> assemble(const string& text) {
 	static const std::map<string, uint32_t> enums = {
 		{"Shader", 1}, {"Tessellation", 3}, {"Logical", 0}, {"GLSL450", 1}, {"Vertex", 0}, {"TessControl", 1}, {"TessEval", 2}, {"Fragment", 4},
 		{"OriginUpperLeft", 7}, {"Triangles", 22}, {"SpacingEqual", 1}, {"VertexOrderCcw", 5}, {"OutputVertices", 26}, {"RelaxedPrecision", 0},
-		{"Block", 2}, {"BuiltIn", 11}, {"Flat", 14}, {"Patch", 15}, {"Location", 30}, {"Component", 31}, {"Index", 32}, {"Position", 0},
+		{"SpecId", 1}, {"Block", 2}, {"BuiltIn", 11}, {"Flat", 14}, {"Patch", 15}, {"Location", 30}, {"Component", 31}, {"Index", 32}, {"Position", 0},
 		{"InvocationId", 8}, {"TessLevelOuter", 11}, {"TessLevelInner", 12}, {"TessCoord", 13}, {"FragCoord", 15}, {"SampleMask", 20}, {"VertexIndex", 42},
 		{"Input", 1}, {"Output", 3}, {"Private", 6}, {"None", 0},
 	};
@@ -270,6 +272,7 @@ struct Options {
 	VkPipelineCreateFlags flags = 0;
 	std::map<string, VkShaderModule>* modules = nullptr;	// Modules to share
 	VkPipelineCreationFeedbackCreateInfo* feedback = nullptr;
+	const VkSpecializationInfo* specialization = nullptr;	// Of the fragment stage
 };
 
 static VkResult createPipeline(const Options& o, VkPipeline* pipeline) {
@@ -286,6 +289,7 @@ static VkResult createPipeline(const Options& o, VkPipeline* pipeline) {
 		info.stage = stage;
 		info.module = module(text);
 		info.pName = "main";
+		if (stage == VK_SHADER_STAGE_FRAGMENT_BIT) { info.pSpecializationInfo = o.specialization; }
 		stages.push_back(info);
 	};
 	addStage(VK_SHADER_STAGE_VERTEX_BIT, o.vs);
@@ -895,6 +899,20 @@ static vector<Case> cacheCases() {
 	return result;
 }
 
+// Pipelines whose fragment shaders differ only in a constant, so that each has a shader library of its own.
+static vector<Options> distinctPipelines() {
+	vector<Options> result;
+	for (int i = 0; i < 48; i++) {
+		Options o;
+		o.vs = plainVS;
+		o.fs = fragment('f', "%o", outDecoration, outVariable + "%k = OpConstant %f " + std::to_string(i + 1) + ".25\n%kv = OpConstantComposite %f4 %k %k %k %k\n",
+			"%sum = OpFAdd %f4 %vf %kv\nOpStore %o %sum\n");
+		o.formats = {RGBA_F};
+		result.push_back(o);
+	}
+	return result;
+}
+
 static vector<uint8_t> readFile(const string& path) {
 	vector<uint8_t> data;
 	if (FILE* file = fopen(path.c_str(), "rb")) {
@@ -928,6 +946,10 @@ static void checkCacheWrite(const char* path) {
 		c.options.cache = c.reference.cache = cache;
 		c.options.modules = c.reference.modules = &modules;
 		checkCase(c, false);
+	}
+	for (auto o : distinctPipelines()) {
+		o.cache = cache;
+		createPipeline(o, &pipeline);
 	}
 	auto validData = cacheData(validCache), data = cacheData(cache);
 	auto valid = shadersIn(validData), all = shadersIn(data);
@@ -1073,6 +1095,11 @@ static void checkDeferredCompile(const char* path) {
 	vector<uint8_t> mergedData = cacheData(merged);
 	check("the merged cache writes data of the same size", mergedData.size() == data.size());
 	check("data written", writeFile(string(path) + ".saved", saved) && writeFile(string(path) + ".merged", mergedData));
+	m.cache = merged;
+	compiled = compiles();
+	check("a merged copy of a shader that is not compiled yet compiles there once, converts nothing, and draws as without a cache",
+		  createPipeline(m, &pipeline) == VK_SUCCESS && pipeline && compiles() - compiled == perPipeline && conversions() == converted &&
+		  render({pipeline}, m) == render({uncached}, m));
 }
 
 // A stored shader that fails to compile fails its pipeline once, and the other pipelines of the cache still work. Needs
@@ -1110,13 +1137,153 @@ static void checkDeferredCompileFailure() {
 	feedback.pPipelineStageCreationFeedbacks = stageFB;
 	b.feedback = &feedback;
 	check("a stored shader that fails to compile fails its pipeline", createPipeline(b, &pipeline) != VK_SUCCESS && !pipeline && compiles() > compiled);
+	uint32_t perFailure = compiles() - compiled;
 	printf("      feedback: pipeline %#x, stages %#x %#x\n", pipelineFB.flags, stageFB[0].flags, stageFB[1].flags);
 	check("and its creation feedback has no bits for the pipeline and the failed stage", pipelineFB.flags == 0 && stageFB[1].flags == 0);
 	b.feedback = nullptr;
 	compiled = compiles();
 	check("and is not compiled again", createPipeline(b, &pipeline) != VK_SUCCESS && !pipeline && compiles() == compiled && conversions() == converted);
+
+	// The same from threads that create the pipeline at once, from the cache data read again.
+	b.cache = createCache(data);
+	compiled = compiles();
+	std::atomic<int> waiting(8), failed(0);
+	vector<std::thread> threads;
+	for (int i = 0; i < 8; i++) {
+		threads.emplace_back([&] {
+			VkPipeline p;
+			for (waiting--; waiting > 0; ) {}
+			failed += createPipeline(b, &p) != VK_SUCCESS && !p;
+		});
+	}
+	for (auto& t : threads) { t.join(); }
+	check("on 8 threads at once, it fails every pipeline and compiles once", failed == 8 && compiles() - compiled == perFailure && conversions() == converted);
 	check("another pipeline from the same cache still works",
 		  a.cache && createPipeline(a, &pipeline) == VK_SUCCESS && pipeline && conversions() == converted && render({pipeline}, a) == render({uncached}, a));
+}
+
+// Creates the pipelines on threads that take them in turn, and returns how many succeeded.
+static int createOnThreads(vector<Options>& pipelines, vector<VkPipeline>& created, int threadCount) {
+	std::atomic<int> waiting(threadCount), next(0), succeeded(0);
+	vector<std::thread> threads;
+	created.assign(pipelines.size(), VK_NULL_HANDLE);
+	for (int t = 0; t < threadCount; t++) {
+		threads.emplace_back([&] {
+			for (waiting--; waiting > 0; ) {}
+			for (int i; (i = next++) < int(pipelines.size()); ) { succeeded += createPipeline(pipelines[i], &created[i]) == VK_SUCCESS && created[i]; }
+		});
+	}
+	for (auto& t : threads) { t.join(); }
+	return succeeded;
+}
+
+// 0207: stored shaders that pipelines on several threads use for the first time compile at the same time, each once, and
+// draw as without a cache. Before, each compiled under the lock of the cache, one at a time. run.sh gives this an empty
+// Metal shader cache, so every compile is cold. The sum of the compile times over the time that they took together is
+// the mean number of compiles at once: at most 1 when they run one at a time.
+static void checkParallelCompile(const char* path) {
+	vector<uint8_t> data = readFile(path);
+	vector<Options> pipelines = distinctPipelines();
+	std::map<string, VkShaderModule> modules;
+	for (auto& o : pipelines) {
+		if ( !modules[o.vs] ) { modules[o.vs] = shader(o.vs); }
+		modules[o.fs] = shader(o.fs);
+		o.modules = &modules;
+	}
+	VkPipelineCache cache = createCache(data);
+	for (auto& o : pipelines) { o.cache = cache; }
+	vector<VkPipeline> created;
+	uint32_t compiled = compiles(), converted = conversions();
+	double compileStart = compileTime();
+	auto start = std::chrono::steady_clock::now();
+	int succeeded = createOnThreads(pipelines, created, 8);
+	double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+	double atOnce = (compileTime() - compileStart) / wall;
+	printf("      %u compiles for %zu pipelines, %.0f ms of compiles in %.0f ms: %.2f at once\n",
+		   compiles() - compiled, pipelines.size(), compileTime() - compileStart, wall, atOnce);
+	check("pipelines on 8 threads from stored shaders all succeed, compile each shader once and convert none",
+		  succeeded == int(pipelines.size()) && compiles() - compiled == pipelines.size() + 1 && conversions() == converted);
+	check("their compiles run at the same time", atOnce > 1.5);
+
+	bool same = true;
+	for (size_t i = 0; i < pipelines.size(); i++) {
+		Options o = pipelines[i];
+		o.cache = VK_NULL_HANDLE;
+		VkPipeline uncached;
+		same = same && createPipeline(o, &uncached) == VK_SUCCESS && render({created[i]}, o) == render({uncached}, o);
+	}
+	check("and each draws as without a cache", same);
+
+	vector<uint8_t> saved = cacheData(cache);
+	VkPipelineCache reread = createCache(saved);
+	for (auto& o : pipelines) { o.cache = reread; }
+	converted = conversions();
+	check("the cache, saved after that, writes data of the same size, from which every pipeline is created without a conversion",
+		  saved.size() == data.size() && createOnThreads(pipelines, created, 8) == int(pipelines.size()) && conversions() == converted);
+
+	// Copies merged from a cache that is not used compile on threads.
+	VkPipelineCache source = createCache(data), merged = createCache();
+	vkMergePipelineCaches(device, merged, 1, &source);
+	for (auto& o : pipelines) { o.cache = merged; }
+	compiled = compiles();
+	succeeded = createOnThreads(pipelines, created, 8);
+	check("merged copies compile on 8 threads, each once",
+		  succeeded == int(pipelines.size()) && compiles() - compiled == pipelines.size() + 1 && conversions() == converted);
+	vkDestroyPipelineCache(device, cache, nullptr);
+	vkDestroyPipelineCache(device, reread, nullptr);
+	vkDestroyPipelineCache(device, merged, nullptr);	// run.sh runs this with MallocScribble
+}
+
+// 0207: a stored library specialized with macros, as SPIRV-Cross does for a specialization constant that sizes an array.
+// Threads that ask for one variant at once compile it once, under the lock of the library; each variant draws its own
+// value; a merged copy works after its source cache is destroyed.
+static void checkMacroVariants() {
+	Options o;
+	o.vs = plainVS;
+	o.fs = fragment('f', "%o", outDecoration + "OpDecorate %len SpecId 7\n", outVariable + "%len = OpSpecConstant %u 4\n%arr = OpTypeArray %f4 %len\n"
+		"%pa = OpTypePointer Private %arr\n%pe = OpTypePointer Private %f4\n%storage = OpVariable %pa Private\n",
+		"%lenf = OpConvertUToF %f %len\n%v = OpCompositeConstruct %f4 %lenf %lenf %lenf %lenf\n%e = OpAccessChain %pe %storage %u_0\n"
+		"OpStore %e %v\n%r = OpLoad %f4 %e\nOpStore %o %r\n");
+	o.formats = {RGBA_F};
+	std::map<string, VkShaderModule> modules = {{o.vs, shader(o.vs)}, {o.fs, shader(o.fs)}};
+	o.modules = &modules;
+	VkSpecializationMapEntry entry = {7, 0, 4};
+	uint32_t values[] = {4, 8, 12};
+	VkSpecializationInfo specs[3];
+	for (int i = 0; i < 3; i++) { specs[i] = {1, &entry, 4, &values[i]}; }
+	o.specialization = &specs[0];
+	o.cache = createCache();
+	VkPipeline pipeline;
+	uint32_t compiled = compiles();
+	check("a specialization constant that sizes an array compiles a macro variant", createPipeline(o, &pipeline) == VK_SUCCESS && compiles() - compiled == 3);
+	vector<uint8_t> data = cacheData(o.cache);
+	uint32_t converted = conversions();
+
+	// Creates 8 pipelines on 8 threads, with specs[a] and specs[b] in turn, and checks compiles and pixels.
+	auto batch = [&](const string& name, int a, int b, uint32_t expected) {
+		vector<Options> requests(8, o);
+		for (int i = 0; i < 8; i++) { requests[i].specialization = &specs[i % 2 ? b : a]; }
+		vector<VkPipeline> created;
+		compiled = compiles();
+		int succeeded = createOnThreads(requests, created, 8);
+		printf("      %s: %u compiles\n", name.c_str(), compiles() - compiled);
+		bool pixels = succeeded == 8;
+		for (int i = 0; i < 8 && pixels; i++) {
+			vector<float> want(size * size * 4, float(values[i % 2 ? b : a]));
+			auto got = render({created[i]}, requests[i]);
+			pixels = got.size() == 1 && got[0].size() == want.size() * 4 && memcmp(got[0].data(), want.data(), got[0].size()) == 0;
+		}
+		check(name + ": all created, " + std::to_string(expected) + " compiles, no conversion, each draws its value",
+			  pixels && compiles() - compiled == expected && conversions() == converted);
+	};
+	o.cache = createCache(data);
+	batch("one variant of a stored library on 8 threads", 0, 0, 3);	// vertex, fragment, variant
+	batch("two new variants on 8 threads", 1, 2, 2);
+	VkPipelineCache source = o.cache;
+	o.cache = createCache();
+	vkMergePipelineCaches(device, o.cache, 1, &source);
+	vkDestroyPipelineCache(device, source, nullptr);
+	batch("merged copy, its source cache destroyed", 0, 0, 3);
 }
 
 // Cache data read and never used, then the cache and the device destroyed. run.sh runs this with MallocPreScribble, so
@@ -1247,6 +1414,10 @@ int main(int argc, char** argv) {
 		checkDeferredCompile(argv[3]);
 	} else if (mode == "destroy" && argc > 3) {
 		checkDestroyUnused(argv[3]);
+	} else if (mode == "macro") {
+		checkMacroVariants();
+	} else if (mode == "parallel" && argc > 3) {
+		checkParallelCompile(argv[3]);
 	} else if (mode == "identity" && argc > 3) {
 		checkCacheIdentity(argv[3]);
 	} else if (mode == "fail") {
