@@ -45,6 +45,7 @@ static VkCommandPool commandPool;
 static VkPipelineLayout layout;
 static VkPhysicalDeviceMemoryProperties memoryProperties;
 static int failures, retries;	// retries: warnings that a pipeline is compiled again
+static int skips;				// Warnings that a command is skipped for a null pipeline
 
 // The start of MoltenVK's MVKPerformanceStatistics, which vkGetPerformanceStatisticsMVK copies as far as asked.
 struct Tracker { uint32_t count; double latest, previous, average, minimum, maximum; };
@@ -262,6 +263,9 @@ struct Options {
 	string vs, fs, tcs, tes;
 	vector<VkFormat> formats;
 	bool attribute = false;		// Describes a float4 at location 0, from a buffer that holds 0.25
+	VkFormat attributeFormat = VK_FORMAT_R32G32B32A32_SFLOAT;	// Of that attribute
+	uint32_t stride = 16;		// Of its binding
+	vector<VkVertexInputAttributeDescription> moreAttributes;	// From the same binding
 	uint32_t writeMask = 0xf;
 	bool blend = false;
 	uint32_t samples = 1;
@@ -297,12 +301,14 @@ static VkResult createPipeline(const Options& o, VkPipeline* pipeline) {
 	addStage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, o.tes);
 	addStage(VK_SHADER_STAGE_FRAGMENT_BIT, o.fs);
 
-	VkVertexInputBindingDescription binding = {0, 16, VK_VERTEX_INPUT_RATE_VERTEX};
-	VkVertexInputAttributeDescription attribute = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+	VkVertexInputBindingDescription binding = {0, o.stride, VK_VERTEX_INPUT_RATE_VERTEX};
+	vector<VkVertexInputAttributeDescription> attributes = o.moreAttributes;
+	attributes.insert(attributes.begin(), {0, 0, o.attributeFormat, 0});
 	VkPipelineVertexInputStateCreateInfo vertexInput = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-	vertexInput.vertexBindingDescriptionCount = vertexInput.vertexAttributeDescriptionCount = o.attribute;
+	vertexInput.vertexBindingDescriptionCount = o.attribute;
+	vertexInput.vertexAttributeDescriptionCount = o.attribute ? uint32_t(attributes.size()) : 0;
 	vertexInput.pVertexBindingDescriptions = &binding;
-	vertexInput.pVertexAttributeDescriptions = &attribute;
+	vertexInput.pVertexAttributeDescriptions = attributes.data();
 	VkPipelineInputAssemblyStateCreateInfo inputAssembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
 	inputAssembly.topology = o.tcs.empty() ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
 	VkPipelineTessellationStateCreateInfo tessellation = {VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
@@ -411,7 +417,7 @@ static Image createImage(VkFormat format, uint32_t samples) {
 static uint32_t bytesPerPixel(VkFormat format) {
 	switch (format) {
 		case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: return 16;
-		case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: return 8;
+		case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R16G16B16A16_UINT: return 8;
 		default: return 4;
 	}
 }
@@ -543,11 +549,13 @@ struct Case {
 	bool fixable = true;
 	bool canRead = true;
 	int retries = 1;
+	vector<uint8_t> firstPixel;		// If not empty, the bytes expected in the first pixel of the first attachment
 };
 
 static const VkFormat R_F = VK_FORMAT_R32_SFLOAT, R_U = VK_FORMAT_R32_UINT, R_I = VK_FORMAT_R32_SINT, RG_F = VK_FORMAT_R32G32_SFLOAT,
 	RG_U = VK_FORMAT_R32G32_UINT, RG_I = VK_FORMAT_R32G32_SINT, RGBA_F = VK_FORMAT_R32G32B32A32_SFLOAT, RGBA_U = VK_FORMAT_R32G32B32A32_UINT,
-	RGBA_I = VK_FORMAT_R32G32B32A32_SINT, RGBA8 = VK_FORMAT_R8G8B8A8_UNORM, RGBA8_U = VK_FORMAT_R8G8B8A8_UINT;
+	RGBA_I = VK_FORMAT_R32G32B32A32_SINT, RGBA8 = VK_FORMAT_R8G8B8A8_UNORM, RGBA8_U = VK_FORMAT_R8G8B8A8_UINT, RGBA8_I = VK_FORMAT_R8G8B8A8_SINT,
+	RG16_U = VK_FORMAT_R16G16_UINT, RGBA16_U = VK_FORMAT_R16G16B16A16_UINT, RG16_F = VK_FORMAT_R16G16_SFLOAT, RGBA8_S = VK_FORMAT_R8G8B8A8_SNORM;
 
 static string plainVS, colorVS, missingAttributeVS, missingAttributesVS, readAttributeVS, colorFS, missingInputFS;
 static string tcs, tes;
@@ -749,8 +757,21 @@ static vector<Case> cases() {
 			string("%v = OpCompositeConstruct %u4 ") + (swapped ? "%b2 %b1" : "%b1 %b2") + " %u_0 %u_0\nOpStore %o %v\n");
 		add("two types at one location, format " + std::to_string(format) + (swapped ? ", swapped" : ""), fs, {format}, {RG_U}, reference);
 	}
-	reject("output f4 to RGBA8_UINT", store('f'), {RGBA8_U});
-	reject("at most one retry", fragment('f', "%o %q", two, twoVariables, "OpStore %o $V\nOpStore %q %vf\n"), {R_U, RGBA8_U}, 1);
+	// 8- and 16-bit integer attachments get each 32-bit component clamped to their range, as for an integer output of the
+	// same bits. In the first pixel these are 0x12345, 0xfffedcba, 0x5a5b791f and 0xa5a486e0, out of range for all of them.
+	// Normalized and 16-bit float attachments are float.
+	add("output f4 to RGBA8_UINT", store('f'), {RGBA8_U}, {RGBA8_U}, store('u')).firstPixel = {0xff, 0xff, 0xff, 0xff};
+	add("output f4 to RGBA8_SINT", store('f'), {RGBA8_I}, {RGBA8_I}, store('i')).firstPixel = {0x7f, 0x80, 0x7f, 0x80};
+	add("output f4 to RG16_UINT", store('f'), {RG16_U}, {RG16_U}, store('u')).firstPixel = {0xff, 0xff, 0xff, 0xff};
+	add("output i4 to RGBA16_UINT", store('i'), {RGBA16_U}, {RGBA16_U}, store('u')).firstPixel = vector<uint8_t>(8, 0xff);
+	add("output u4 to RGBA8_UNORM", store('u'), {RGBA8}, {RGBA8}, store('f'));
+	add("output i4 to RGBA8_SNORM", store('i'), {RGBA8_S}, {RGBA8_S}, store('f'));
+	add("output u4 to RG16_SFLOAT", store('u'), {RG16_F}, {RG16_F}, store('f'));
+	add("two attachments, 32 and 8 bits", fragment('f', "%o %q", two, twoVariables, "OpStore %o $V\nOpStore %q %vf\n"), {R_U, RGBA8_U}, {R_U, RGBA8_U},
+		fragment('u', "%o %q", two, outVariable + "%q = OpVariable %ou4 Output\n", "OpStore %o $V\nOpStore %q %bits\n"));
+	reject("at most one retry", fragment('f', "%o %a", outDecoration + "OpDecorate %a Location 1\n",
+		outVariable + "%ar = OpTypeArray %f4 %u_2\n%pa = OpTypePointer Output %ar\n%a = OpVariable %pa Output\n",
+		"OpStore %o $V\n%p0 = OpAccessChain %of4 %a %u_0\nOpStore %p0 $V\n%p1 = OpAccessChain %of4 %a %u_1\nOpStore %p1 $V\n"), {R_U, R_U, R_U}, 1);
 	reject("initialized output", fragment('f', "%o", outDecoration, "%zero = OpConstantNull %f4\n%o = OpVariable %of4 Output %zero\n", "OpStore %o $V\n"), {R_U});
 	reject("output array", fragment('f', "%o", outDecoration, "%a = OpTypeArray %f4 %u_2\n%pa = OpTypePointer Output %a\n%o = OpVariable %pa Output\n",
 		"%p0 = OpAccessChain %of4 %o %u_0\nOpStore %p0 $V\n%p1 = OpAccessChain %of4 %o %u_1\nOpStore %p1 $V\n"), {R_U, R_U});
@@ -759,18 +780,29 @@ static vector<Case> cases() {
 	reject("dual source", fragment('f', "%o %q", outDecoration + "OpDecorate %q Location 0\nOpDecorate %q Index 1\n", twoVariables, "OpStore %o $V\nOpStore %q %half\n"), {R_U});
 
 	// Vertex attributes (0110) and vertex outputs (0112)
+	// The bytes 00 00 80 3e of 0.25, as unsigned or signed bytes, which the same shader reads where the pipeline describes them so.
 	{
-		Case& c = add("missing vertex attribute", colorFS, {RGBA8}, {RGBA8});
-		c.options.vs = missingAttributeVS;
-		c.reference.vs = readAttributeVS;
+		Case& c = add("missing vertex attribute", colorFS, {RGBA_F}, {RGBA_F});
+		c.options.vs = c.reference.vs = missingAttributeVS;
 		c.options.attribute = c.reference.attribute = true;
+		c.reference.moreAttributes = {{3, 0, VK_FORMAT_R8G8B8A8_USCALED, 0}};
 		c.retries = 0;
 	}
 	{
-		Case& c = add("missing integer vertex attributes", colorFS, {RGBA8}, {RGBA8});
-		c.options.vs = missingAttributesVS;
+		Case& c = add("missing integer vertex attributes", colorFS, {RGBA_F}, {RGBA_F});
+		c.options.vs = c.reference.vs = missingAttributesVS;
+		c.options.attribute = c.reference.attribute = true;
+		c.reference.moreAttributes = {{3, 0, VK_FORMAT_R8G8B8A8_UINT, 0}, {4, 0, VK_FORMAT_R8G8B8A8_SINT, 0}};
+		c.retries = 0;
+	}
+	{
+		// Stride 0 with a 2-byte attribute gives a Metal stride of 2, which 4 bytes would pass, so the attribute reads zero.
+		Case& c = add("missing vertex attribute, vertex buffer stride below 4", colorFS, {RGBA_F}, {RGBA_F});
+		c.options.vs = missingAttributeVS;
 		c.reference.vs = readAttributeVS;
 		c.options.attribute = c.reference.attribute = true;
+		c.options.attributeFormat = c.reference.attributeFormat = VK_FORMAT_R16_SFLOAT;
+		c.options.stride = c.reference.stride = 0;
 		c.retries = 0;
 	}
 	{
@@ -785,14 +817,31 @@ static vector<Case> cases() {
 	}
 	{
 		Case& c = add("all three", missingInputFS, {R_U}, {R_F}, colorFS);
-		c.options.vs = missingAttributeVS;
-		c.reference.vs = readAttributeVS;
+		c.options.vs = c.reference.vs = missingAttributeVS;
 		c.options.attribute = c.reference.attribute = true;
+		c.reference.moreAttributes = {{3, 0, VK_FORMAT_R8G8B8A8_USCALED, 0}};
 		c.retries = 2;
 	}
+	// The fragment shader reads location 0 as uint4, which the vertex shader writes as the float4 0.5, 0.5, 0.5, 1.
+	const string uintInput = "OpDecorate %in Location 0\nOpDecorate %in Flat\n", readUint = "%iv = OpLoad %u4 %in\n%fv = OpConvertUToF %f4 %iv\n";
+	const string uintColorVS = vertex("%o", outDecoration, "%o = OpVariable %ou4 Output\n", "%hu = OpBitcast %u4 %half\nOpStore %o %hu\n");
 	{
-		Case& c = reject("vertex output with another type", fragment('f', "%in %o", "OpDecorate %in Location 0\nOpDecorate %in Flat\n" + outDecoration,
-			"%in = OpVariable %iu4 Input\n" + outVariable, "%iv = OpLoad %u4 %in\n%fv = OpConvertUToF %f4 %iv\nOpStore %o %fv\n"), {RGBA8});
+		Case& c = add("vertex output with another type", fragment('f', "%in %o", uintInput + outDecoration, "%in = OpVariable %iu4 Input\n" + outVariable,
+			readUint + "OpStore %o %fv\n"), {RGBA_F}, {RGBA_F});
+		c.options.vs = colorVS;
+		c.reference.vs = uintColorVS;
+	}
+	{
+		Case& c = add("vertex output with another type, and a missing one", fragment('f', "%in %m %o", uintInput + "OpDecorate %m Location 10\n" + outDecoration,
+			"%in = OpVariable %iu4 Input\n%m = OpVariable %if4 Input\n" + outVariable, readUint + "%mv = OpLoad %f4 %m\n%s = OpFAdd %f4 %fv %mv\nOpStore %o %s\n"),
+			{RGBA_F}, {RGBA_F});
+		c.options.vs = colorVS;
+		c.reference.vs = vertex("%o %z", outDecoration + "OpDecorate %z Location 10\n", "%o = OpVariable %ou4 Output\n%zero = OpConstantNull %f4\n%z = OpVariable %of4 Output %zero\n",
+			"%hu = OpBitcast %u4 %half\nOpStore %o %hu\n");
+	}
+	{
+		Case& c = reject("vertex output with another type and vector length", fragment('f', "%in %o", uintInput + outDecoration, "%in = OpVariable %iu2 Input\n" + outVariable,
+			"%iv = OpLoad %u2 %in\n%ix = OpCompositeExtract %u %iv 0\n%fx = OpConvertUToF %f %ix\n%fv = OpCompositeConstruct %f4 %fx %fx %fx %fx\nOpStore %o %fv\n"), {RGBA8});
 		c.options.vs = colorVS;
 	}
 	return result;
@@ -824,6 +873,13 @@ static void checkCase(const Case& c, bool off) {
 	}
 	auto got = render({pipeline}, c.options), want = render({reference}, c.reference);
 	check(c.name, !c.canRead || got == want);
+	if ( !c.firstPixel.empty() ) {
+		vector<uint8_t> first(got[0].begin(), got[0].begin() + std::min(got[0].size(), c.firstPixel.size()));
+		printf("      first pixel:");
+		for (uint8_t b : first) { printf(" %02x", b); }
+		printf("\n");
+		check(c.name + ": the bytes of the first pixel", first == c.firstPixel);
+	}
 	if (c.canRead && got != want) {
 		for (size_t i = 0; i < got.size(); i++) {
 			for (size_t b = 0, shown = 0; b + 4 <= got[i].size() && shown < 4; b += 4) {
@@ -1307,24 +1363,32 @@ static void checkNullPipelines() {
 	check("null pipeline", render({VK_NULL_HANDLE}, o, Draws::AllAndDispatches) == clear && want != clear);
 	check("null pipeline after a valid one", render({valid, VK_NULL_HANDLE}, o, Draws::AllAndDispatches) == want);
 	check("null pipeline before a valid one", render({VK_NULL_HANDLE, valid}, o, Draws::AllAndDispatches) == want);
+	// 0210: each of the 4 draw and 2 dispatch commands, each recorded 3 times, is logged once.
+	printf("      %d skip warnings\n", skips);
+	check("each skipped command is logged once", skips == 6);
 }
 
 static void checkAlternatingDraws() {
-	Options o;
-	o.vs = readAttributeVS;
-	o.fs = colorFS;
-	o.formats = {RGBA8};
-	o.attribute = true;
-	VkPipeline valid, corrected;
-	createPipeline(o, &valid);
-	o.vs = missingAttributeVS;
-	createPipeline(o, &corrected);
-	check("missing vertex attribute, in turn with a valid pipeline",
-		  corrected && render({valid, corrected, valid, corrected}, o, Draws::All) == render({valid}, o));
+	for (bool attribute : {true, false}) {
+		Options o;
+		o.vs = attribute ? readAttributeVS : colorVS;
+		o.fs = colorFS;
+		o.formats = {RGBA_F};
+		o.attribute = attribute;
+		VkPipeline valid, corrected;
+		createPipeline(o, &valid);
+		o.vs = missingAttributeVS;
+		createPipeline(o, &corrected);
+		auto first = render({valid}, o), second = render({corrected}, o);
+		check(string("missing vertex attribute, in turn with a valid pipeline, ") + (attribute ? "from the vertex buffer" : "zero"),
+			  corrected && first != second && render({valid, corrected, valid, corrected}, o, Draws::All) == second &&
+			  render({corrected, valid, corrected, valid}, o, Draws::All) == first);
+	}
 }
 
 static VkBool32 countRetries(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
 	retries += data->pMessage && strstr(data->pMessage, "Compiling the pipeline again") != nullptr;
+	skips += data->pMessage && strstr(data->pMessage, "is skipped because no valid pipeline is bound") != nullptr;
 	return VK_FALSE;
 }
 
@@ -1420,6 +1484,22 @@ int main(int argc, char** argv) {
 		checkParallelCompile(argv[3]);
 	} else if (mode == "identity" && argc > 3) {
 		checkCacheIdentity(argv[3]);
+	} else if (mode == "dump" && argc > 3) {
+		// For the manual cross-build check of MAINTENANCE.md: writes the cache data of every pipeline of the draw cases that
+		// is created, each in a cache of its own, to <dir>/<case>-opt.bin and <dir>/<case>-ref.bin. Compare two builds with cmp.
+		int i = 0;
+		for (auto& c : cases()) {
+			for (int r = 0; r < 2; r++) {
+				Options o = r ? c.reference : c.options;
+				if (o.vs.empty()) { continue; }
+				o.cache = createCache();
+				VkPipeline p;
+				if (createPipeline(o, &p) == VK_SUCCESS && p) {
+					writeFile(string(argv[3]) + "/" + std::to_string(i) + (r ? "-ref" : "-opt") + ".bin", cacheData(o.cache));
+				}
+			}
+			i++;
+		}
 	} else if (mode == "fail") {
 		checkDeferredCompileFailure();
 	} else {

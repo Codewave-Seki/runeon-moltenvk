@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alexdremov <dremov.me@gmail.com>
+Date: Fri, 5 Jun 2026 23:52:12 +0200
+Subject: [PATCH] Give vertex outputs the type of the fragment inputs that read
+ them
+
+Metal fails to compile a pipeline whose fragment function reads a
+location that the vertex function writes with another component type
+("Fragment input(s) user(locnN) mismatching vertex shader output
+type(s) or not written by vertex shader"). 0112 repairs only locations
+that the vertex shader does not write.
+
+After this error, give each such vertex output the component type of
+the fragment input in the copy of the vertex shader that 0112 makes,
+with a bitcast where the shader stores or loads it, so the fragment
+shader reads the bits that the vertex shader wrote. The changer of 0204
+does this, now for the outputs of any entry point, and is renamed
+changeOutputTypes(). Only 32-bit float, signed and unsigned outputs of
+the same vector length are changed. The fragment shader is not
+converted again.
+
+Everything else of 0112 stays: it acts only after this error, once, the
+copy has its own module key, and MVK_FIX_MISSING_VERTEX_OUTPUTS=0
+disables it. A pipeline that 0112 already repairs, with no location of
+another type, gets the same shader as before and the same warning.
+
+Adopted from https://github.com/DiAvisoo/MoltenVK-Detroit (the type
+alignment of commit de6b6e402e4f2dace40acebd521ce821d32bbdb5).
+
+Modifications: reimplemented on the SPIR-V of the vertex shader, as in
+0112. The source changes the interface types of every vertex shader
+conversion and relies on KhronosGroup/SPIRV-Cross pull 2639; this acts
+only where Metal rejects the pipeline and leaves SPIRV-Cross unchanged.
+Another vector length, an output in a block, and tessellation
+pipelines still fail.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm   | 36 ++++++++++++++-----
+ .../MoltenVKShaderConverter/SPIRVSupport.cpp  |  8 +++--
+ .../MoltenVKShaderConverter/SPIRVSupport.h    | 12 +++----
+ 3 files changed, 39 insertions(+), 17 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index b3ff473f..1d802c8e 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1086,7 +1086,7 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 		}
+ 	}
+ 	auto code = _fragmentModule->getSPIRV();
+-	if ( !changeFragmentOutputTypes(code, pFragmentSS->pName, types) ) { return false; }
++	if ( !changeOutputTypes(code, spv::ExecutionModelFragment, pFragmentSS->pName, types) ) { return false; }
+ 
+ 	MVKMTLFunction func = replaceShader(_fragmentModule, _ownsFragmentModule, code, shaderConfig, pFragmentSS, "Fragment");
+ 	if ( !func.getMTLFunction() ) { return false; }
+@@ -1135,8 +1135,10 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ // not write. Vulkan does not define the value, so convert a copy of the vertex shader that also writes zero to the missing
+ // locations. The copy is a different shader module to the shader caches, because its code is different, and the fragment
+ // shader is not converted again. Returns whether the descriptor was changed. MVK_FIX_MISSING_VERTEX_OUTPUTS=0 disables it.
+-// ponytail: only locations that the vertex shader does not write at all, as 32-bit types and without tessellation.
+-// A location that it writes with another type fails to compile as before.
++// Downstream change: a location that the vertex shader writes with another component type gets the type of the fragment
++// input in the same copy, and keeps the bits of the values.
++// ponytail: only 32-bit types and without tessellation. Another vector length, an output in a block, or a location above 31,
++// which is past the limits that MoltenVK reports, fails as before.
+ bool MVKGraphicsPipeline::addMissingVertexOutputs(MTLRenderPipelineDescriptor* plDesc,
+ 												  const VkGraphicsPipelineCreateInfo* pCreateInfo,
+ 												  const SPIRVTessReflectionData& reflectData,
+@@ -1152,15 +1154,28 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 	if ( !getShaderOutputs(_vertexModule->getSPIRV(), spv::ExecutionModelVertex, pVertexSS->pName, vtxOutputs, errorLog) ||
+ 		 !getShaderInputs(_fragmentModule->getSPIRV(), spv::ExecutionModelFragment, pFragmentSS->pName, fragInputs, errorLog) ) { return false; }
+ 
++	auto outputType = [](const SPIRVShaderInterfaceVariable& var) {
++		return (var.baseType == SPIRType::Float ? SPIRVOutputType::Float : var.baseType == SPIRType::UInt ? SPIRVOutputType::UInt :
++				var.baseType == SPIRType::Int ? SPIRVOutputType::Int : SPIRVOutputType::Any);
++	};
+ 	std::vector<SPIRVShaderInterfaceVariable> missing;
++	std::vector<SPIRVOutputType> types;		// Downstream change: by location, the types of outputs to change
+ 	for (auto& fi : fragInputs) {
+-		if (fi.builtin != spv::BuiltInMax || (fi.baseType != SPIRType::Float && fi.baseType != SPIRType::Int && fi.baseType != SPIRType::UInt)) { continue; }
+-		if (std::none_of(vtxOutputs.begin(), vtxOutputs.end(), [&](const SPIRVShaderInterfaceVariable& vo) {
++		if (fi.builtin != spv::BuiltInMax || outputType(fi) == SPIRVOutputType::Any) { continue; }
++		auto vo = std::find_if(vtxOutputs.begin(), vtxOutputs.end(), [&](const SPIRVShaderInterfaceVariable& vo) {
+ 			return vo.builtin == spv::BuiltInMax && vo.location == fi.location && vo.component == fi.component;
+-		})) { missing.push_back(fi); }
++		});
++		if (vo == vtxOutputs.end()) {
++			missing.push_back(fi);
++		} else if (fi.location < 32 && outputType(*vo) != SPIRVOutputType::Any && vo->baseType != fi.baseType && vo->vecWidth == fi.vecWidth) {
++			if (types.size() <= fi.location) { types.resize(fi.location + 1, SPIRVOutputType::Any); }
++			types[fi.location] = outputType(fi);
++		}
+ 	}
+ 	auto code = _vertexModule->getSPIRV();
+-	if (missing.empty() || !addZeroVertexOutputs(code, pVertexSS->pName, missing)) { return false; }
++	if (missing.empty() && types.empty()) { return false; }
++	if ( !types.empty() && !changeOutputTypes(code, spv::ExecutionModelVertex, pVertexSS->pName, types) ) { return false; }
++	if ( !missing.empty() && !addZeroVertexOutputs(code, pVertexSS->pName, missing) ) { return false; }
+ 
+ 	SPIRVToMSLConversionConfiguration shaderConfig;
+ 	initShaderConversionConfig(shaderConfig, pCreateInfo, reflectData);
+@@ -1168,7 +1183,12 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 	MVKMTLFunction func = replaceShader(_vertexModule, _ownsVertexModule, code, shaderConfig, pVertexSS, "Vertex");
+ 	if ( !func.getMTLFunction() ) { return false; }
+ 
+-	reportWarning(VK_SUCCESS, "Fragment shader reads %u input(s) that the vertex shader does not write. Compiling the pipeline again with zero for them.", (uint32_t)missing.size());
++	if (types.empty()) {
++		reportWarning(VK_SUCCESS, "Fragment shader reads %u input(s) that the vertex shader does not write. Compiling the pipeline again with zero for them.", (uint32_t)missing.size());
++	} else {
++		reportWarning(VK_SUCCESS, "Fragment shader reads %u input(s) that the vertex shader does not write, and %u location(s) that it writes with another type. Compiling the pipeline again with zero for the first and with the bits of the vertex output for the second.",
++					  (uint32_t)missing.size(), (uint32_t)std::count_if(types.begin(), types.end(), [](SPIRVOutputType t) { return t != SPIRVOutputType::Any; }));
++	}
+ 	plDesc.vertexFunction = func.getMTLFunction();
+ 	return true;
+ }
+diff --git a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.cpp b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.cpp
+index d4a10e30..7ffc41b9 100644
+--- a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.cpp
++++ b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.cpp
+@@ -168,7 +168,7 @@ void mvk::logSPIRV(vector<uint32_t>& /*spirv*/, string& spvLog) {
+ 	spvLog.append("\n");
+ }
+ 
+-bool mvk::changeFragmentOutputTypes(vector<uint32_t>&, const string&, const vector<SPIRVOutputType>&) { return false; }
++bool mvk::changeOutputTypes(vector<uint32_t>&, uint32_t, const string&, const vector<SPIRVOutputType>&) { return false; }
+ 
+ #else
+ 
+@@ -207,6 +207,7 @@ namespace {
+ struct OutputTypeChanger : SPIRVWriter {
+ 	struct Pointer { uint32_t type, componentType, componentPointerType; };	// The changed types
+ 
++	uint32_t executionModel;
+ 	const string* entryName;
+ 	const vector<SPIRVOutputType>* typeAtLocation;
+ 	set<uint32_t> interface;					// Of the entry point
+@@ -258,7 +259,7 @@ struct OutputTypeChanger : SPIRVWriter {
+ 		auto find = [&](uint32_t id) { auto ptr = pointers.find(id); return ptr != pointers.end() ? &ptr->second : nullptr; };
+ 		switch (inst.opcode) {
+ 			case spv::OpEntryPoint:
+-				if (w[1] == spv::ExecutionModelFragment && *entryName == (const char*)&w[3]) {
++				if (w[1] == executionModel && *entryName == (const char*)&w[3]) {
+ 					for (uint32_t i = 3; i < inst.num_operands; i++) { interface.insert(w[inst.operands[i].offset]); }
+ 				}
+ 				break;
+@@ -327,10 +328,11 @@ struct OutputTypeChanger : SPIRVWriter {
+ };
+ }
+ 
+-bool mvk::changeFragmentOutputTypes(vector<uint32_t>& spv, const string& entryName, const vector<SPIRVOutputType>& typeAtLocation) {
++bool mvk::changeOutputTypes(vector<uint32_t>& spv, uint32_t executionModel, const string& entryName, const vector<SPIRVOutputType>& typeAtLocation) {
+ 	if (spv.size() < 5) { return false; }
+ 
+ 	OutputTypeChanger changer;
++	changer.executionModel = executionModel;
+ 	changer.entryName = &entryName;
+ 	changer.typeAtLocation = &typeAtLocation;
+ 	changer.bound = spv[3];
+diff --git a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.h b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.h
+index a9d7ac5b..e0235fbb 100644
+--- a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.h
++++ b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVSupport.h
+@@ -52,16 +52,16 @@ namespace mvk {
+ 	 */
+ 	bool ensureSPIRVEndianness(std::vector<uint32_t>& spv);
+ 
+-	/** Downstream change: the type of the components of a fragment shader output. */
++	/** Downstream change: the type of the components of a shader output. */
+ 	enum class SPIRVOutputType { Any, Float, UInt, Int };
+ 
+ 	/**
+-	 * Downstream change: gives the 32-bit scalar and vector color outputs of the fragment entry point the component type that
+-	 * is wanted at their location, if there is one. Values are converted where the code loads and stores the output, and keep
+-	 * their bits. Returns false, with the code unchanged, if there is nothing to change, or if an output to change is used in
+-	 * another way than by loads, stores and component access, or is initialized, or if the code has dual-source outputs.
++	 * Downstream change: gives the 32-bit scalar and vector outputs of the entry point of the execution model (a spv::ExecutionModel)
++	 * the component type that is wanted at their location, if there is one. Values are converted where the code loads and stores
++	 * the output, and keep their bits. Returns false, with the code unchanged, if there is nothing to change, or if an output to
++	 * change is used in another way than by loads, stores and component access, or is initialized, or if the code has dual-source outputs.
+ 	 */
+-	bool changeFragmentOutputTypes(std::vector<uint32_t>& spv, const std::string& entryName, const std::vector<SPIRVOutputType>& typeAtLocation);
++	bool changeOutputTypes(std::vector<uint32_t>& spv, uint32_t executionModel, const std::string& entryName, const std::vector<SPIRVOutputType>& typeAtLocation);
+ 
+ 	struct SPIRVShaderInterfaceVariable;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

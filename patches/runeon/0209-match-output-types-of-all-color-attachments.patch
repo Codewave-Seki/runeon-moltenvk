@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WIndFate <windfate@vip.qq.com>
+Date: Thu, 10 Dec 2026 13:00:00 +0900
+Subject: [PATCH] Match fragment outputs to color attachments of every type
+
+0204 repairs a fragment output whose type Metal rejects for its color
+attachment only for attachments with 32-bit components. Metal also
+rejects a float output to an 8- or 16-bit integer attachment, such as
+R8G8B8A8_UINT or R16G16_UINT, and an integer output to a normalized or
+16-bit float attachment.
+
+Take the type that the copy of the fragment shader must write from the
+format type of each attachment, from MVKPixelFormats::getFormatType():
+float for float, half, unorm and snorm formats, unsigned or signed for
+integer formats of any width. The shader output stays a 32-bit type, as
+in 0204, and keeps its bits; Metal clamps a 32-bit integer to the
+range of a narrower integer attachment. The attachment format of the
+pipeline is never changed.
+
+Everything else of 0204 stays: it acts only after Metal reports this
+error, once, with a copy of the shader that has its own module key, and
+MVK_FIX_COLOR_ATTACHMENT_TYPES=0 disables it. An output whose type
+matches its attachment is not changed, so a pipeline that 0204 already
+repairs gets the same shader as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 96086d39..b3ff473f 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1066,7 +1066,7 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ // attachment, even if the color write mask is empty. Vulkan leaves the value undefined, so convert a copy of the fragment
+ // shader whose outputs have the type of their attachment and keep the bits of the values. The format of the attachment stays.
+ // Returns whether the descriptor was changed. MVK_FIX_COLOR_ATTACHMENT_TYPES=0 disables it.
+-// ponytail: only attachments with 32-bit components, and not dual-source blending. Others fail to compile as before.
++// ponytail: not dual-source blending, which fails to compile as before.
+ bool MVKGraphicsPipeline::matchFragmentOutputTypes(MTLRenderPipelineDescriptor* plDesc,
+ 												   const SPIRVToMSLConversionConfiguration& shaderConfig,
+ 												   const VkPipelineShaderStageCreateInfo* pFragmentSS,
+@@ -1074,12 +1074,14 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 	static const bool enabled = mvkGetEnvVarNumber("MVK_FIX_COLOR_ATTACHMENT_TYPES", 1) != 0;
+ 	if ( !enabled || !pFragmentSS || compileError.find("is not compatible with a MTLPixelFormat") == std::string::npos ) { return false; }
+ 
++	// Downstream change: every color format by its type, also 8- and 16-bit integers, and normalized formats, which are float.
++	// Metal clamps a 32-bit integer output to the range of a narrower integer attachment.
+ 	std::vector<SPIRVOutputType> types(kMVKMaxColorAttachmentCount, SPIRVOutputType::Any);
+ 	for (uint32_t i = 0; i < kMVKMaxColorAttachmentCount; i++) {
+-		switch (plDesc.colorAttachments[i].pixelFormat) {
+-			case MTLPixelFormatR32Float: case MTLPixelFormatRG32Float: case MTLPixelFormatRGBA32Float: types[i] = SPIRVOutputType::Float; break;
+-			case MTLPixelFormatR32Uint:	 case MTLPixelFormatRG32Uint:  case MTLPixelFormatRGBA32Uint:  types[i] = SPIRVOutputType::UInt;  break;
+-			case MTLPixelFormatR32Sint:	 case MTLPixelFormatRG32Sint:  case MTLPixelFormatRGBA32Sint:  types[i] = SPIRVOutputType::Int;   break;
++		switch (getPixelFormats()->getFormatType(plDesc.colorAttachments[i].pixelFormat)) {
++			case kMVKFormatColorHalf:	case kMVKFormatColorFloat:	types[i] = SPIRVOutputType::Float; break;
++			case kMVKFormatColorUInt8:	case kMVKFormatColorUInt16:	case kMVKFormatColorUInt32:	types[i] = SPIRVOutputType::UInt;  break;
++			case kMVKFormatColorInt8:	case kMVKFormatColorInt16:	case kMVKFormatColorInt32:	types[i] = SPIRVOutputType::Int;   break;
+ 			default: break;
+ 		}
+ 	}
+-- 
+2.54.0 (Apple Git-157)
+

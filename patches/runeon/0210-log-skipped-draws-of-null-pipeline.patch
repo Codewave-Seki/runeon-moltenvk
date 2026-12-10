@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WIndFate <windfate@vip.qq.com>
+Date: Thu, 10 Dec 2026 14:00:00 +0900
+Subject: [PATCH] Log draws and dispatches skipped for a null pipeline
+
+0203 skips the draws and dispatches recorded while an application has a
+null pipeline bound, which it does when it ignores a failed pipeline
+creation. The skips leave no trace in the log, so a missing object on
+screen cannot be traced to them.
+
+Log one MoltenVK warning the first time each of vkCmdDraw,
+vkCmdDrawIndexed, vkCmdDrawIndirect, vkCmdDrawIndexedIndirect,
+vkCmdDispatch and vkCmdDispatchIndirect is skipped in the process, so
+at most six lines, never one per draw. A null handle carries no
+identity of the pipeline that failed; the failure itself is already
+logged when the pipeline is created. Command buffers can be encoded on
+several threads, so each flag is atomic. Nothing else changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm  | 12 ++++++++--
+ MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm      | 24 +++++++++++++++----
+ MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h |  4 ++++
+ .../MoltenVK/Commands/MVKCommandBuffer.mm     |  6 +++++
+ 4 files changed, 40 insertions(+), 6 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm
+index 4a767744..a8eea0c4 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm
+@@ -43,7 +43,11 @@
+ }
+ 
+ void MVKCmdDispatch::encode(MVKCommandEncoder* cmdEncoder) {
+-	if ( !cmdEncoder->getComputePipeline() ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
++	if ( !cmdEncoder->getComputePipeline() ) {	// Downstream change: see MVKCommandEncoder::bindPipeline()
++		static std::atomic<bool> logged;
++		cmdEncoder->logSkippedCommand(logged, "vkCmdDispatch");
++		return;
++	}
+ 	MTLRegion mtlThreadgroupCount = MTLRegionMake3D(_baseGroupX, _baseGroupY, _baseGroupZ, _groupCountX, _groupCountY, _groupCountZ);
+ 	cmdEncoder->finalizeDispatchState();	// Ensure all updated state has been submitted to Metal
+ 	id<MTLComputeCommandEncoder> mtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDispatch);
+@@ -70,7 +74,11 @@
+ }
+ 
+ void MVKCmdDispatchIndirect::encode(MVKCommandEncoder* cmdEncoder) {
+-	if ( !cmdEncoder->getComputePipeline() ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
++	if ( !cmdEncoder->getComputePipeline() ) {	// Downstream change: see MVKCommandEncoder::bindPipeline()
++		static std::atomic<bool> logged;
++		cmdEncoder->logSkippedCommand(logged, "vkCmdDispatchIndirect");
++		return;
++	}
+ 	cmdEncoder->endComputeEncoderForIndirectArgs();	// Downstream change: see MVKCommandEncoder
+     cmdEncoder->finalizeDispatchState();	// Ensure all updated state has been submitted to Metal
+     [cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDispatch) dispatchThreadgroupsWithIndirectBuffer: _mtlIndirectBuffer
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index a04e47c4..16346dc4 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -173,7 +173,11 @@
+ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
+ 
+ 	if (_vertexCount == 0 || _instanceCount == 0) { return; }	// Nothing to do.
+-	if ( !cmdEncoder->getGraphicsPipeline() ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
++	if ( !cmdEncoder->getGraphicsPipeline() ) {	// Downstream change: see MVKCommandEncoder::bindPipeline()
++		static std::atomic<bool> logged;
++		cmdEncoder->logSkippedCommand(logged, "vkCmdDraw");
++		return;
++	}
+ 
+ 	cmdEncoder->restartMetalRenderPassIfNeeded();
+ 
+@@ -448,7 +452,11 @@
+ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
+ 
+ 	if (_indexCount == 0 || _instanceCount == 0) { return; }	// Nothing to do.
+-	if ( !cmdEncoder->getGraphicsPipeline() ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
++	if ( !cmdEncoder->getGraphicsPipeline() ) {	// Downstream change: see MVKCommandEncoder::bindPipeline()
++		static std::atomic<bool> logged;
++		cmdEncoder->logSkippedCommand(logged, "vkCmdDrawIndexed");
++		return;
++	}
+ 
+ 	cmdEncoder->restartMetalRenderPassIfNeeded();
+ 
+@@ -934,7 +942,11 @@ static void bindIndirectZeroDivisorVertexBuffers(MVKCommandEncoder* cmdEncoder,
+ }
+ 
+ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
+-	if ( !cmdEncoder->getGraphicsPipeline() ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
++	if ( !cmdEncoder->getGraphicsPipeline() ) {	// Downstream change: see MVKCommandEncoder::bindPipeline()
++		static std::atomic<bool> logged;
++		cmdEncoder->logSkippedCommand(logged, "vkCmdDrawIndirect");
++		return;
++	}
+ 
+ 	cmdEncoder->restartMetalRenderPassIfNeeded();
+ 	id<MTLBuffer> indirectBuffer = _mtlIndirectBuffer;
+@@ -1308,7 +1320,11 @@ static void bindIndirectZeroDivisorVertexBuffers(MVKCommandEncoder* cmdEncoder,
+ }
+ 
+ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibbOrig) {
+-	if ( !cmdEncoder->getGraphicsPipeline() ) { return; }	// Downstream change: see MVKCommandEncoder::bindPipeline()
++	if ( !cmdEncoder->getGraphicsPipeline() ) {	// Downstream change: see MVKCommandEncoder::bindPipeline()
++		static std::atomic<bool> logged;
++		cmdEncoder->logSkippedCommand(logged, "vkCmdDrawIndexedIndirect");
++		return;
++	}
+ 
+ 	id<MTLBuffer> indirectBuffer = _mtlIndirectBuffer;
+ 	VkDeviceSize indirectBufferOffset = _mtlIndirectBufferOffset;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
+index 2d138418..dfeeab04 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
+@@ -27,6 +27,7 @@
+ #include "MVKQueryPool.h"
+ #include "MVKSmallVector.h"
+ #include <unordered_map>
++#include <atomic>
+ 
+ class MVKCommandPool;
+ class MVKQueueCommandBufferSubmission;
+@@ -411,6 +412,9 @@ public:
+ 	/** Returns the compute pipeline. */
+ 	MVKComputePipeline* getComputePipeline() { return getVkCompute()._pipeline; }
+ 
++	/** Downstream change: logs that a command is skipped because no valid pipeline is bound, once for each logged flag. */
++	void logSkippedCommand(std::atomic<bool>& logged, const char* cmdName);
++
+     /**
+ 	 * Copy bytes into the Metal encoder at a Metal vertex buffer index, and optionally indicate
+ 	 * that this binding might override a desriptor binding. If so, the descriptor binding will
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+index 049183e0..0e97f0a5 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -927,6 +927,12 @@ static MVKBarrierStage commandUseToBarrierStage(MVKCommandUse use) {
+     }
+ }
+ 
++// Downstream change: each command that skips a null pipeline has one flag, so the log shows each kind once, not every draw.
++void MVKCommandEncoder::logSkippedCommand(std::atomic<bool>& logged, const char* cmdName) {
++	if (logged.exchange(true, std::memory_order_relaxed)) { return; }
++	reportWarning(VK_SUCCESS, "%s is skipped because no valid pipeline is bound; the application bound a null pipeline, possibly one that failed to compile. Later skips of %s are not logged.", cmdName, cmdName);
++}
++
+ void MVKCommandEncoder::signalEvent(MVKEvent* mvkEvent, bool status) {
+ 	endCurrentMetalEncoding();
+ 	mvkEvent->encodeSignal(_mtlCmdBuffer, status);
+-- 
+2.54.0 (Apple Git-157)
+

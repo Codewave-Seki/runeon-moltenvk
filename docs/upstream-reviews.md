@@ -372,3 +372,82 @@ Wrong pictures: reports on pulls 2901 and 2905 describe a blown-out picture in a
 - `0207`: a library that is not in the cache is converted and compiled under the lock of the cache, as upstream does, so pipelines whose shaders are new still wait for each other.
 - `0207`: a thread that waits for another thread's compile of the same library adds that wait to its stage feedback duration.
 - `0207`: the lock of the variant map closes a race of upstream, where `MVKShaderLibrary::getMTLFunction()` runs without the lock of the cache and two threads that specialize one library at once could both add a variant. `macro` in `tests/run.sh` checks it. A variant compiles under the lock of its library, so other variants of the same library wait for it.
+
+<a id="pipeline-interface-parity-20261210"></a>
+## PIPELINE-INTERFACE-PARITY-20261210
+
+- Base: unchanged, `5189f8de86ec365860f63bf1da736815cfaea5cd`.
+- Patch set: `1.4.2-patched.8`, which keeps every patch of `1.4.2-patched.6` and adds `0113`, `0209`, `0114` and `0210`. It does not contain `0208`: `1.4.2-patched.7` is not part of this series.
+- Sources: [DiAvisoo/MoltenVK-Detroit](https://github.com/DiAvisoo/MoltenVK-Detroit) commits `779b99c8922c5f1775fde6dc92f8f621dcc29587` (vertex input part, for `0113`) and `de6b6e402e4f2dace40acebd521ce821d32bbdb5` (type alignment, for `0114`), by alexdremov, reviewed again with `d131e1c6` and `653c1d81`. [gauthierpiarrette/highball](https://github.com/gauthierpiarrette/highball) `spike/patches/moltenvk-lenient-interfaces.patch` at `6d12171c6edf531c1c62f82f4cdca5e1773bd4ec` carries the same vertex input and color attachment code behind its own switch; no code is taken from it. Hrava 3.1.3 is reported to ship the same library; it was not examined. `0209` and `0210` are Runeon changes.
+
+### Why
+
+On another Mac, a player of Detroit: Become Human saw characters on the main menu drawn with large dark-blue or inverted skin areas, an offset ghost and colored noise, from time to time; with the MoltenVK-Detroit library the problem did not appear. In a maintainer's main-menu run of `1.4.2-patched.6` on an Apple M3 Max, MoltenVK logged no `Render pipeline compile failed`, so `0204` and `0112` never acted, and logged "It will read zero" from `0110` 324 times: attribute 12 (`in_vfMsBindPosePosition`) 142 times, attribute 13 142 times and attribute 3 (`in_color`) 40 times. The defect was not seen on this machine, and its cause is not established. The one behaviour by which the series differs from the community library in that run is what those attributes read: zeros here, bytes of a vertex buffer there.
+
+### Maintainer decisions
+
+The maintainer approved these on 2026-12-10, as decisions of the maintainer:
+
+1. `0113`: an active vertex attribute that the pipeline does not describe reads what the community library reads, the first 4 bytes of each vertex of the first vertex buffer that the pipeline uses, with that buffer's layout, instead of zeros. Global and on by default, behind the switch of `0110`. Reasons: zeros can turn into NaN or infinity in a shader (the normalization of a zero vector, for example), which temporal effects spread; the community values are used by many players of the game; Vulkan leaves the value undefined. This is an exception to the rule of a local reproduction in `CLAUDE.md` §4: the picture defect was not reproduced, and nothing here shows that `0113` removes it.
+2. `0209`: the repair of `0204` covers 8- and 16-bit integer attachments and integer outputs to float, normalized and half attachments, classified by format type, with the legal approach of `0204`.
+3. `0114`: a location that the vertex shader writes with another type than the fragment shader reads is repaired in the copy of the vertex shader of `0112`, with a bitcast.
+4. `0210`: a draw or dispatch skipped for a null pipeline is logged, without one line per draw.
+
+### Evidence
+
+Observed on an Apple M3 Max with macOS 27.0.1. Every Vulkan probe ran on the `arm64` slice and, under Rosetta 2, the `x86_64` slice, with the same results. This is not a conformance statement.
+
+Metal alone, with `newRenderPipelineStateWithDescriptor`, a vertex attribute described with these formats:
+
+- `MTLVertexFormatUChar4` is accepted for `float4`, `half4`, `uint4` and `ushort4` attributes and rejected for `int4` ("cannot be read using MTLAttributeFormatUChar4"); `MTLVertexFormatChar4` is accepted for `int4` and `float4`. So `0113` uses `Char4` for signed attributes, which the source would fail.
+- Metal also accepts a vertex buffer layout with a stride of 1 or 2 under a 4-byte attribute, and a vertex buffer index that the function also uses as a `[[buffer]]` argument. It does not guard what the source reads without a vertex buffer: buffer 0 with a constant step, which in MoltenVK's vertex stage is the first descriptor buffer or nothing. `0113` keeps the bound zeros of `0110` there, and for a static stride below 4.
+
+Through Vulkan, with `tests/run.sh`; "Base" is `1.4.2-patched.6`, run with the same probe:
+
+| Case | Base | `1.4.2-patched.8` |
+|---|---|---|
+| Float4 attribute not described, beside one described from a buffer of 0.25 | Zeros | The bytes `00 00 80 3e` of 0.25 as `0, 0, 128, 62`: the same pixels as the same shader with the attribute described as `R8G8B8A8_USCALED` at offset 0 |
+| Uint4 and int4 attributes not described | Zeros | The same pixels as with `R8G8B8A8_UINT` and `R8G8B8A8_SINT` |
+| Not described, with no vertex input state, or with a binding of stride 0 and a 2-byte attribute (Metal stride 2) | Zeros | Zeros |
+| Such pipelines and valid ones drawn in turn, with all four draw commands, for the vertex buffer and for the zeros | | Each draw has the pixels of its pipeline |
+| Float output to `R8G8B8A8_UINT`, `R8G8B8A8_SINT` and `R16G16_UINT`, int output to `R16G16B16A16_UINT` | `VK_ERROR_INITIALIZATION_FAILED` | Created after one more compile; the bytes equal those of an integer output of the same bits. In the first pixel, whose components are `0x12345`, `0xfffedcba`, `0x5a5b791f` and `0xa5a486e0`, Metal clamps them to the range of the attachment: `ff ff ff ff`, `7f 80 7f 80`, `ff ff ff ff`, and all `ff` |
+| Uint output to `R8G8B8A8_UNORM` and `R16G16_SFLOAT`, int output to `R8G8B8A8_SNORM` | `VK_ERROR_INITIALIZATION_FAILED` | Created; the bytes equal those of a float output of the same bits |
+| Float outputs to `R32_UINT` and `R8G8B8A8_UINT` in one shader | Fails after one more compile | Created after one more compile |
+| Float output to `R32_UINT` beside a float array output to two more `R32_UINT` | Fails after one more compile | The same: at most one retry |
+| Fragment shader reads location 0 as `uint4`, which the vertex shader writes as the `float4` 0.5, 0.5, 0.5, 1 | `VK_ERROR_INITIALIZATION_FAILED` | Created after one more compile; the same pixels as a vertex shader that writes the bits of that `float4` as `uint4` |
+| The same, and location 10, which the vertex shader does not write | `VK_ERROR_INITIALIZATION_FAILED` | Created after one more compile; the same pixels as a vertex shader that writes those bits and zero |
+| Location 0 read as `uint2`, written as `float4` | `VK_ERROR_INITIALIZATION_FAILED` | The same, without another compile |
+| A null pipeline used by four draw commands and two dispatch commands, recorded three times | No warning | 6 warnings, one per command |
+| Each switch set to 0 | | `VK_ERROR_INITIALIZATION_FAILED` for every case above that is repaired |
+
+- With `MTL_DEBUG_LAYER=1`, and with `MTL_SHADER_VALIDATION=1` as well, every draw case runs without an assertion or a shader validation fault.
+- `tests/run.sh` passes all 672 checks with `1.4.2-patched.8`. With `1.4.2-patched.6` the same probe fails 13 checks of each draw run, which are the new behaviours above, and the null-pipeline warning check, and passes every other check.
+- Pipelines that already compile: cache data written by `write` with the dylib of `1.4.2-patched.6` and of `1.4.2-patched.8` is the same bytes, with LZ4 (47,359 bytes on `arm64`, 47,473 on `x86_64`) and without (52,524), for the probe of `1.4.2-patched.6` and for this one. `dump`, a new probe mode, writes the data of each probe pipeline in a cache of its own: with and without compression, the 96 pipelines that `1.4.2-patched.6` creates give the same bytes with `1.4.2-patched.8`, so every MSL shader of them is the same; `1.4.2-patched.8` creates 10 more, the new cases above. `1.4.2-patched.8` `read`s the data written by `1.4.2-patched.6` with no conversion, and writes data of the same size. So the identifier stays `0x5BA049B7`.
+
+Probe changes: the references of "missing vertex attribute", "missing integer vertex attributes" and "all three" describe the attributes as the bytes that `0113` reads, which the same shader then reads; the cases "output f4 to RGBA8_UINT" and "vertex output with another type" are now repaired; "at most one retry" uses an output array as the conflict that is left, since its earlier pair, kept as "two attachments, 32 and 8 bits", is now repaired; the alternating check covers both the vertex buffer and the zeros. In the cache modes, where modules are shared, the reference of "missing vertex attribute" uses the library that the corrected pipeline converted first, which does not mark location 3 as used, so both pipelines read the attribute through `0113`; only the draw runs compare it with a described attribute.
+
+Not verified: any game with these patches; whether `0113` removes the defect reported on the other Mac; that the values the game reads now are the ones the community library gives it there, beyond reading the same code; GPUs other than the one above, and whether they also clamp narrow integer attachments; `0113` with a dynamic vertex stride smaller than 4 at draw time, or with a vertex buffer whose last vertex is shorter than 4 bytes; `0209` with blending or multisampling of a narrow integer attachment; `0114` with outputs written by `OpCopyMemory` or in a block, which it leaves to fail.
+
+### Taken
+
+| Patch | Author | Source | Behaviour | Modifications |
+|---|---|---|---|---|
+| `0113` | alexdremov | `779b99c8` | An active vertex attribute that the pipeline does not describe reads the first 4 bytes of each vertex of the first vertex buffer that the pipeline uses, at offset 0, with its layout: `UChar4` for float and unsigned attributes, `Char4` for signed ones. Bound zeros, as in `0110`, for a pipeline without a vertex buffer or with a static stride below 4 | Applied to the reflection of the compiled function in `MVKGraphicsPipeline::addMissingVertexAttributes()`, as in `0110`, not the conversion; `Char4` for signed attributes; zeros instead of buffer slot 0 or a short stride |
+| `0209` | WIndFate | Runeon | `matchFragmentOutputTypes()` takes the wanted output type of each color attachment from `MVKPixelFormats::getFormatType()`: float for float, half, unorm and snorm, unsigned or signed for integer formats of every width. Shader outputs stay 32-bit and keep their bits; the attachment format is not changed | Not applicable |
+| `0114` | alexdremov | `de6b6e40` | In `addMissingVertexOutputs()`, after the same Metal error, a vertex output at a location that the fragment shader reads with another 32-bit component type, and the same vector length, gets that type in the copy of the vertex shader, with bitcasts at its loads and stores, in the same retry as the zero outputs. The changer of `0204` becomes `changeOutputTypes()` for any execution model | Reimplemented on the SPIR-V of the vertex shader; the source changes the interface types of every conversion and needs SPIRV-Cross pull 2639 |
+| `0210` | WIndFate | Runeon | `MVKCommandEncoder::logSkippedCommand()` logs one warning the first time each of the six draw and dispatch commands that `0203` skips is skipped in the process, with an atomic flag per command | Not applicable |
+
+Thread safety: `0113` and `0114` work on the descriptor and on copies owned by the pipeline being created, as `0110` and `0112` do. `0209` reads the pixel format tables, which hold every format of a color attachment from device creation, as `addFragmentOutputToPipeline()` already does on many threads. A repaired shader is converted and compiled through the pipeline cache as with `0204` and `0112`, so libraries compiled on first use (`0205`) and outside the cache lock (`0207`) are handled as before.
+
+### Left out
+
+- The fallback of `779b99c8` and of the Highball patch without a vertex buffer (buffer slot 0, stride 1, constant step) and their use of a buffer whose stride is below 4: zeros instead, as described above.
+- The color attachment part of `779b99c8` and of the Highball patch, which changes the attachment format: left out in [PIPELINE-INTERFACE-AND-CACHE-20261129](#pipeline-interface-and-cache-20261129), and still left out.
+- The Highball patch adds undescribed inputs to the conversion of every vertex shader and sets a bit of `pipelineCacheUUID` for its switch. Neither is needed: nothing that is converted or cached changes here.
+
+### Known residuals
+
+- `0113`: unlike `0110`, the values are not defined by the series: they are whatever the application's vertex data holds. With the switch at 0 the pipeline fails; there is no setting that restores the zeros of `0110` alone. The vertex stage of a tessellation pipeline is still not covered.
+- `0209`: 16-bit and dual-source outputs, and a build with `MVK_EXCLUDE_SPIRV_TOOLS`, still fail. Metal clamps out-of-range values for narrow integer attachments on this GPU; Vulkan leaves them undefined.
+- `0114`: another vector length, 16-bit types, outputs in a block or above location 31, and tessellation pipelines still fail, after one compile.
+- `0210`: a null handle names no pipeline; the failed creation is logged when the pipeline is created.
