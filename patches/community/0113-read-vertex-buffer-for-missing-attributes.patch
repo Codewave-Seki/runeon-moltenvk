@@ -10,16 +10,20 @@ shader, for example in the normalization of a zero vector, which
 temporal effects then spread across the picture.
 
 Read what the source fork reads instead: the first 4 bytes of each
-vertex of the first vertex buffer that the pipeline uses, at offset 0,
-with that buffer's layout. Float and unsigned attributes use
+vertex of a vertex buffer that the pipeline uses, at offset 0, with
+that buffer's layout. Float and unsigned attributes use
 MTLVertexFormatUChar4, as the source does. Signed attributes use
 MTLVertexFormatChar4, because Metal rejects UChar4 for them. Vulkan
 leaves the value undefined either way.
 
-The zeros stay where the source reads memory that may be unbound: for a
-pipeline without a vertex buffer, where the source reads Metal buffer
-slot 0, which holds other resources or nothing, and for a buffer with a
-static stride below 4, where 4 bytes can pass the end of the buffer.
+The buffer is the one with the lowest Metal index, as in the source,
+among those that have a described attribute of at least 4 bytes at
+offset 0. The application's own draws read those 4 bytes for every
+vertex, so the read stays inside the buffer whatever the stride, static
+or dynamic. Without such a buffer the zeros of 0110 stay. The source
+takes the first buffer that the pipeline uses, whatever it holds, and
+without one reads Metal buffer slot 0, which holds other resources or
+nothing.
 
 Which attributes are repaired is unchanged: only those that the
 compiled function marks active and the descriptor lacks, where Metal
@@ -32,18 +36,19 @@ input part of commit 779b99c8922c5f1775fde6dc92f8f621dcc29587).
 
 Modifications: applied to the reflection of the compiled function, as
 in 0110, instead of the shader conversion; Char4 for signed attributes;
-zeros instead of slot 0 or a short stride.
+only a buffer with a described attribute of at least 4 bytes at offset
+0, else zeros instead of buffer slot 0.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm | 30 ++++++++++++++++++---
- 1 file changed, 26 insertions(+), 4 deletions(-)
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm | 33 ++++++++++++++++++---
+ 1 file changed, 29 insertions(+), 4 deletions(-)
 
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
-index a724c869..96086d39 100644
+index a724c869..59fd5030 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
-@@ -2009,13 +2009,25 @@ static void setDepthClipConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
+@@ -2009,13 +2009,28 @@ static void setDepthClipConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
  }
  
  // Downstream change: Metal fails to compile a pipeline whose vertex function reads an attribute that is missing from the
@@ -58,21 +63,24 @@ index a724c869..96086d39 100644
  	static const bool enabled = mvkGetEnvVarNumber("MVK_FIX_MISSING_VERTEX_ATTRIBUTES", 1) != 0;
  	if ( !enabled ) { return; }
  
-+	// Downstream change: as in the source fork, read the first 4 bytes of each vertex of the first vertex buffer that the
-+	// pipeline uses, with its layout. Zeros can become NaN or infinity in the shader. They stay for a pipeline without a
-+	// vertex buffer, whose slot 0 holds other resources or nothing, and for a static stride below 4, which the read can pass.
++	// Downstream change: as in the source fork, read the first 4 bytes of each vertex of a vertex buffer that the pipeline
++	// uses, with its layout. Zeros can become NaN or infinity in the shader. Take the buffer with the lowest Metal index that
++	// has a described attribute of at least 4 bytes at offset 0: the application's own draws read those bytes for every
++	// vertex, whatever the stride, so the read stays in the buffer. Without one, the zeros stay.
++	// ponytail: packed formats such as A2B10G10R10 do not count as 4 bytes; such a pipeline reads zeros.
 +	uint32_t vtxBuffIdx = kMVKMaxBufferCount;
-+	for (uint32_t i = 0; i < kMVKMaxBufferCount; i++) {
-+		if ( !_mtlVertexBuffers.get(i) ) { continue; }
-+		NSUInteger stride = plDesc.vertexDescriptor.layouts[i].stride;
-+		if (stride == MTLBufferLayoutStrideDynamic || stride >= 4) { vtxBuffIdx = i; }
-+		break;
++	for (MTLVertexAttribute* va in plDesc.vertexFunction.vertexAttributes) {
++		auto* vaDesc = plDesc.vertexDescriptor.attributes[va.attributeIndex];
++		MTLVertexFormat fmt = vaDesc.format;
++		if (fmt != MTLVertexFormatInvalid && vaDesc.offset == 0 && mvkAdjustFormatVectorToSize(fmt, 3) != fmt) {
++			vtxBuffIdx = min<uint32_t>(vtxBuffIdx, (uint32_t)vaDesc.bufferIndex);
++		}
 +	}
 +
  	for (MTLVertexAttribute* va in plDesc.vertexFunction.vertexAttributes) {
  		auto* vaDesc = plDesc.vertexDescriptor.attributes[va.attributeIndex];
  		if ( !va.active || vaDesc.format != MTLVertexFormatInvalid ) { continue; }
-@@ -2023,7 +2035,7 @@ static void setDepthClipConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
+@@ -2023,7 +2038,7 @@ static void setDepthClipConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
  		// Offset 6 from the vertex buffers is the one that the vertex stage does not use for an implicit buffer.
  		// ponytail: if it is taken by a descriptor, the pipeline fails to compile as before.
  		uint32_t idx = getImplicitBufferIndex(kMVKShaderStageVertex, 6);
@@ -81,7 +89,7 @@ index a724c869..96086d39 100644
  
  		// Metal converts between sizes and vector lengths, but not between float, signed and unsigned.
  		switch (va.attributeType) {
-@@ -2041,6 +2053,16 @@ static void setDepthClipConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
+@@ -2041,6 +2056,16 @@ static void setDepthClipConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
  				vaDesc.format = MTLVertexFormatFloat4;
  				break;
  		}

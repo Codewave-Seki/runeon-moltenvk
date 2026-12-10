@@ -4,9 +4,9 @@ Date: Fri, 5 Jun 2026 23:52:12 +0200
 Subject: [PATCH] Give vertex outputs the type of the fragment inputs that read
  them
 
-Metal fails to compile a pipeline whose fragment function reads a
-location that the vertex function writes with another component type
-("Fragment input(s) user(locnN) mismatching vertex shader output
+Metal fails to compile a pipeline whose fragment function reads as an
+integer a location that the vertex function writes as float, or the
+reverse ("Fragment input(s) user(locnN) mismatching vertex shader output
 type(s) or not written by vertex shader"). 0112 repairs only locations
 that the vertex shader does not write.
 
@@ -15,9 +15,11 @@ the fragment input in the copy of the vertex shader that 0112 makes,
 with a bitcast where the shader stores or loads it, so the fragment
 shader reads the bits that the vertex shader wrote. The changer of 0204
 does this, now for the outputs of any entry point, and is renamed
-changeOutputTypes(). Only 32-bit float, signed and unsigned outputs of
-the same vector length are changed. The fragment shader is not
-converted again.
+changeOutputTypes(). Only 32-bit outputs of the same vector length,
+where exactly one side is float, are changed: Metal accepts signed
+against unsigned, so such a location is left as it is. A location that
+either shader splits into components is left as it is too. The
+fragment shader is not converted again.
 
 Everything else of 0112 stays: it acts only after this error, once, the
 copy has its own module key, and MVK_FIX_MISSING_VERTEX_OUTPUTS=0
@@ -31,18 +33,18 @@ Modifications: reimplemented on the SPIR-V of the vertex shader, as in
 0112. The source changes the interface types of every vertex shader
 conversion and relies on KhronosGroup/SPIRV-Cross pull 2639; this acts
 only where Metal rejects the pipeline and leaves SPIRV-Cross unchanged.
-Another vector length, an output in a block, and tessellation
-pipelines still fail.
+Another vector length, an output in a block, a location split into
+components, and tessellation pipelines still fail.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm   | 36 ++++++++++++++-----
- .../MoltenVKShaderConverter/SPIRVSupport.cpp  |  8 +++--
- .../MoltenVKShaderConverter/SPIRVSupport.h    | 12 +++----
- 3 files changed, 39 insertions(+), 17 deletions(-)
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm   | 42 +++++++++++++++----
+ .../MoltenVKShaderConverter/SPIRVSupport.cpp  |  8 ++--
+ .../MoltenVKShaderConverter/SPIRVSupport.h    | 12 +++---
+ 3 files changed, 45 insertions(+), 17 deletions(-)
 
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
-index b3ff473f..1d802c8e 100644
+index acc09cbb..07c6d548 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
 @@ -1086,7 +1086,7 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
@@ -54,26 +56,31 @@ index b3ff473f..1d802c8e 100644
  
  	MVKMTLFunction func = replaceShader(_fragmentModule, _ownsFragmentModule, code, shaderConfig, pFragmentSS, "Fragment");
  	if ( !func.getMTLFunction() ) { return false; }
-@@ -1135,8 +1135,10 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+@@ -1135,8 +1135,11 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
  // not write. Vulkan does not define the value, so convert a copy of the vertex shader that also writes zero to the missing
  // locations. The copy is a different shader module to the shader caches, because its code is different, and the fragment
  // shader is not converted again. Returns whether the descriptor was changed. MVK_FIX_MISSING_VERTEX_OUTPUTS=0 disables it.
 -// ponytail: only locations that the vertex shader does not write at all, as 32-bit types and without tessellation.
 -// A location that it writes with another type fails to compile as before.
-+// Downstream change: a location that the vertex shader writes with another component type gets the type of the fragment
-+// input in the same copy, and keeps the bits of the values.
-+// ponytail: only 32-bit types and without tessellation. Another vector length, an output in a block, or a location above 31,
-+// which is past the limits that MoltenVK reports, fails as before.
++// Downstream change: a location that the vertex shader writes as float and the fragment shader reads as an integer, or the
++// reverse, gets the type of the fragment input in the same copy, and keeps the bits of the values. Metal accepts signed
++// against unsigned, which is left alone.
++// ponytail: only 32-bit types and without tessellation. Another vector length, an output in a block, a location that either
++// shader splits into components, or a location above 31, which is past the limits that MoltenVK reports, fails as before.
  bool MVKGraphicsPipeline::addMissingVertexOutputs(MTLRenderPipelineDescriptor* plDesc,
  												  const VkGraphicsPipelineCreateInfo* pCreateInfo,
  												  const SPIRVTessReflectionData& reflectData,
-@@ -1152,15 +1154,28 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+@@ -1152,15 +1155,33 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
  	if ( !getShaderOutputs(_vertexModule->getSPIRV(), spv::ExecutionModelVertex, pVertexSS->pName, vtxOutputs, errorLog) ||
  		 !getShaderInputs(_fragmentModule->getSPIRV(), spv::ExecutionModelFragment, pFragmentSS->pName, fragInputs, errorLog) ) { return false; }
  
 +	auto outputType = [](const SPIRVShaderInterfaceVariable& var) {
 +		return (var.baseType == SPIRType::Float ? SPIRVOutputType::Float : var.baseType == SPIRType::UInt ? SPIRVOutputType::UInt :
 +				var.baseType == SPIRType::Int ? SPIRVOutputType::Int : SPIRVOutputType::Any);
++	};
++	auto isSplit = [&](uint32_t location) {
++		auto split = [&](const SPIRVShaderInterfaceVariable& var) { return var.builtin == spv::BuiltInMax && var.location == location && var.component; };
++		return std::any_of(vtxOutputs.begin(), vtxOutputs.end(), split) || std::any_of(fragInputs.begin(), fragInputs.end(), split);
 +	};
  	std::vector<SPIRVShaderInterfaceVariable> missing;
 +	std::vector<SPIRVOutputType> types;		// Downstream change: by location, the types of outputs to change
@@ -87,7 +94,8 @@ index b3ff473f..1d802c8e 100644
 +		});
 +		if (vo == vtxOutputs.end()) {
 +			missing.push_back(fi);
-+		} else if (fi.location < 32 && outputType(*vo) != SPIRVOutputType::Any && vo->baseType != fi.baseType && vo->vecWidth == fi.vecWidth) {
++		} else if (fi.location < 32 && outputType(*vo) != SPIRVOutputType::Any && (vo->baseType == SPIRType::Float) != (fi.baseType == SPIRType::Float) &&
++				   vo->vecWidth == fi.vecWidth && !isSplit(fi.location)) {
 +			if (types.size() <= fi.location) { types.resize(fi.location + 1, SPIRVOutputType::Any); }
 +			types[fi.location] = outputType(fi);
 +		}
@@ -100,7 +108,7 @@ index b3ff473f..1d802c8e 100644
  
  	SPIRVToMSLConversionConfiguration shaderConfig;
  	initShaderConversionConfig(shaderConfig, pCreateInfo, reflectData);
-@@ -1168,7 +1183,12 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+@@ -1168,7 +1189,12 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
  	MVKMTLFunction func = replaceShader(_vertexModule, _ownsVertexModule, code, shaderConfig, pVertexSS, "Vertex");
  	if ( !func.getMTLFunction() ) { return false; }
  

@@ -1,7 +1,7 @@
 {
   "patchSetId": "1.4.2-patched.8",
   "baseId": "moltenvk-main-5189f8de",
-  "resultTree": "bf5c55745cae0c714212d7e364dcfae5c18e9891",
+  "resultTree": "4fa9ab7cbd84c41cf36ab2137230d6ef29ef57a4",
   "patches": [
     {
       "order": 1,
@@ -201,19 +201,19 @@
     {
       "order": 19,
       "path": "patches/community/0113-read-vertex-buffer-for-missing-attributes.patch",
-      "sha256": "fa1358045cbdac42963d9a4cb5ef0aaae6f32c23095faa2b92e288d8469228f6",
+      "sha256": "37f1650c200ff7351c0fb1721c89862c696bcc5caf82663d9a8fa241b16d77c8",
       "kind": "community",
       "author": "alexdremov <dremov.me@gmail.com>",
       "sourceUrl": "https://github.com/DiAvisoo/MoltenVK-Detroit",
       "sourceCommits": [
         "779b99c8922c5f1775fde6dc92f8f621dcc29587"
       ],
-      "summary": "Read the first 4 bytes of each vertex of the first vertex buffer, instead of zeros, for vertex attributes that the shader uses and the pipeline does not describe; zeros stay without a vertex buffer or with a static stride below 4"
+      "summary": "Read the first 4 bytes of each vertex of a vertex buffer that has a described attribute of at least 4 bytes at offset 0, instead of zeros, for vertex attributes that the shader uses and the pipeline does not describe; zeros stay without such a buffer"
     },
     {
       "order": 20,
       "path": "patches/runeon/0209-match-output-types-of-all-color-attachments.patch",
-      "sha256": "5e194ce0236d6fc6aa456eae6927338b4c7489b3a12ac5180275765325e8c9b0",
+      "sha256": "1e7998740c9a30f2606698eb9b5e33e9474ca7a84a4524c89976dd5d7a53c43c",
       "kind": "runeon",
       "author": "WIndFate <windfate@vip.qq.com>",
       "summary": "Repair fragment outputs whose type Metal rejects for color attachments of every format type, including 8- and 16-bit integer and normalized formats, keeping the bits"
@@ -221,14 +221,14 @@
     {
       "order": 21,
       "path": "patches/community/0114-match-vertex-output-types.patch",
-      "sha256": "f3958245d9f06ab04882cf70d1d7433d03e0b7e7f4992eba9dd9dbb478f5ca59",
+      "sha256": "c1b7c5bda8fd46d35428a6e87641ad855dba6196a586e731a5711fdc65fabe7f",
       "kind": "community",
       "author": "alexdremov <dremov.me@gmail.com>",
       "sourceUrl": "https://github.com/DiAvisoo/MoltenVK-Detroit",
       "sourceCommits": [
         "de6b6e402e4f2dace40acebd521ce821d32bbdb5"
       ],
-      "summary": "Compile a pipeline again with vertex outputs of the type of the fragment inputs that read them, keeping the bits, when Metal rejects a location written with another type"
+      "summary": "Compile a pipeline again with vertex outputs of the type of the fragment inputs that read them, keeping the bits, when Metal rejects a location written as float and read as an integer, or the reverse"
     },
     {
       "order": 22,

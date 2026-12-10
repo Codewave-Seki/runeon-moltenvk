@@ -264,8 +264,9 @@ struct Options {
 	vector<VkFormat> formats;
 	bool attribute = false;		// Describes a float4 at location 0, from a buffer that holds 0.25
 	VkFormat attributeFormat = VK_FORMAT_R32G32B32A32_SFLOAT;	// Of that attribute
-	uint32_t stride = 16;		// Of its binding
-	vector<VkVertexInputAttributeDescription> moreAttributes;	// From the same binding
+	uint32_t stride = 16;		// Of its binding, and of binding 1
+	uint32_t bindings = 1;		// 2 adds binding 1, from a buffer that holds 0.75
+	vector<VkVertexInputAttributeDescription> moreAttributes;
 	uint32_t writeMask = 0xf;
 	bool blend = false;
 	uint32_t samples = 1;
@@ -301,13 +302,13 @@ static VkResult createPipeline(const Options& o, VkPipeline* pipeline) {
 	addStage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, o.tes);
 	addStage(VK_SHADER_STAGE_FRAGMENT_BIT, o.fs);
 
-	VkVertexInputBindingDescription binding = {0, o.stride, VK_VERTEX_INPUT_RATE_VERTEX};
+	VkVertexInputBindingDescription binding[2] = {{0, o.stride, VK_VERTEX_INPUT_RATE_VERTEX}, {1, o.stride, VK_VERTEX_INPUT_RATE_VERTEX}};
 	vector<VkVertexInputAttributeDescription> attributes = o.moreAttributes;
 	attributes.insert(attributes.begin(), {0, 0, o.attributeFormat, 0});
 	VkPipelineVertexInputStateCreateInfo vertexInput = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-	vertexInput.vertexBindingDescriptionCount = o.attribute;
+	vertexInput.vertexBindingDescriptionCount = o.attribute ? o.bindings : 0;
 	vertexInput.vertexAttributeDescriptionCount = o.attribute ? uint32_t(attributes.size()) : 0;
-	vertexInput.pVertexBindingDescriptions = &binding;
+	vertexInput.pVertexBindingDescriptions = binding;
 	vertexInput.pVertexAttributeDescriptions = attributes.data();
 	VkPipelineInputAssemblyStateCreateInfo inputAssembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
 	inputAssembly.topology = o.tcs.empty() ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
@@ -447,11 +448,13 @@ static vector<vector<uint8_t>> render(const vector<VkPipeline>& pipelines, const
 		attachments.push_back(info);
 	}
 
-	static VkBuffer vertexBuffer, commandData;
-	if ( !vertexBuffer ) {
+	static VkBuffer vertexBuffers[2], commandData;
+	if ( !commandData ) {
 		void* data;
-		vertexBuffer = createBuffer(48, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &data);
-		for (int i = 0; i < 12; i++) { ((float*)data)[i] = 0.25f; }
+		for (int b = 0; b < 2; b++) {
+			vertexBuffers[b] = createBuffer(48, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &data);
+			for (int i = 0; i < 12; i++) { ((float*)data)[i] = b ? 0.75f : 0.25f; }
+		}
 		commandData = createBuffer(256, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, &data);
 		const uint32_t indices[] = {0, 1, 2}, draw[] = {3, 1, 0, 0}, drawIndexed[] = {3, 1, 0, 0, 0}, dispatch[] = {1, 1, 1};
 		memcpy((char*)data, indices, sizeof(indices));
@@ -503,8 +506,8 @@ static vector<vector<uint8_t>> render(const vector<VkPipeline>& pipelines, const
 	VkViewport viewport = {0, 0, float(size), float(size), 0, 1};
 	vkCmdSetViewport(cmd, 0, 1, &viewport);
 	vkCmdSetScissor(cmd, 0, 1, &area);
-	VkDeviceSize zero = 0;
-	vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer, &zero);
+	VkDeviceSize zero[2] = {};
+	vkCmdBindVertexBuffers(cmd, 0, 2, vertexBuffers, zero);
 	vkCmdBindIndexBuffer(cmd, commandData, 0, VK_INDEX_TYPE_UINT32);
 	for (size_t i = 0; i < pipelines.size(); i++) {
 		if (o.renderPass && i) { vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE); }
@@ -550,6 +553,7 @@ struct Case {
 	bool canRead = true;
 	int retries = 1;
 	vector<uint8_t> firstPixel;		// If not empty, the bytes expected in the first pixel of the first attachment
+	bool valid = false;				// Metal accepts it as it is, also with the switches off
 };
 
 static const VkFormat R_F = VK_FORMAT_R32_SFLOAT, R_U = VK_FORMAT_R32_UINT, R_I = VK_FORMAT_R32_SINT, RG_F = VK_FORMAT_R32G32_SFLOAT,
@@ -795,6 +799,29 @@ static vector<Case> cases() {
 		c.reference.moreAttributes = {{3, 0, VK_FORMAT_R8G8B8A8_UINT, 0}, {4, 0, VK_FORMAT_R8G8B8A8_SINT, 0}};
 		c.retries = 0;
 	}
+	// Binding 1 has the lower Metal index; its 0.75 has the bytes 00 00 40 3f. A buffer counts only with 4 bytes at offset 0.
+	const string twoBufferVS = vertex("%a %b %m %o", "OpDecorate %a Location 0\nOpDecorate %b Location 1\nOpDecorate %m Location 3\n" + outDecoration,
+		"%a = OpVariable %if4 Input\n%b = OpVariable %if4 Input\n%m = OpVariable %if4 Input\n%o = OpVariable %of4 Output\n",
+		"%av = OpLoad %f4 %a\n%bv = OpLoad %f4 %b\n%mv = OpLoad %f4 %m\n%s1 = OpFAdd %f4 %av %bv\n%s2 = OpFAdd %f4 %s1 %mv\nOpStore %o %s2\n");
+	for (VkFormat second : {VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8_UNORM}) {
+		bool full = second == VK_FORMAT_R32G32B32A32_SFLOAT;
+		Case& c = add(string("missing vertex attribute, two vertex buffers, the second with ") + (full ? "4 bytes" : "2 bytes") + " at offset 0", colorFS, {RGBA_F}, {RGBA_F});
+		c.options.vs = c.reference.vs = twoBufferVS;
+		c.options.attribute = c.reference.attribute = true;
+		c.options.bindings = c.reference.bindings = 2;
+		c.options.moreAttributes = {{1, 1, second, 0}};
+		c.reference.moreAttributes = {{1, 1, second, 0}, {3, full ? 1u : 0u, VK_FORMAT_R8G8B8A8_USCALED, 0}};
+		c.retries = 0;
+	}
+	{
+		// Only a 2-byte attribute at offset 0, with stride 16: the last vertex may hold no more, so the attribute reads zero.
+		Case& c = add("missing vertex attribute, no 4 bytes at offset 0", colorFS, {RGBA_F}, {RGBA_F});
+		c.options.vs = missingAttributeVS;
+		c.reference.vs = readAttributeVS;
+		c.options.attribute = c.reference.attribute = true;
+		c.options.attributeFormat = c.reference.attributeFormat = VK_FORMAT_R16_SFLOAT;
+		c.retries = 0;
+	}
 	{
 		// Stride 0 with a 2-byte attribute gives a Metal stride of 2, which 4 bytes would pass, so the attribute reads zero.
 		Case& c = add("missing vertex attribute, vertex buffer stride below 4", colorFS, {RGBA_F}, {RGBA_F});
@@ -839,6 +866,23 @@ static vector<Case> cases() {
 		c.reference.vs = vertex("%o %z", outDecoration + "OpDecorate %z Location 10\n", "%o = OpVariable %ou4 Output\n%zero = OpConstantNull %f4\n%z = OpVariable %of4 Output %zero\n",
 			"%hu = OpBitcast %u4 %half\nOpStore %o %hu\n");
 	}
+	// Metal accepts signed against unsigned, so 0114 leaves them, and 0112 alone repairs the missing location, as before.
+	const string intInput = "%iv = OpLoad %i4 %in\n%fv = OpConvertSToF %f4 %iv\n";
+	{
+		Case& c = add("uint vertex output to an int input, accepted as it is", fragment('f', "%in %o", uintInput + outDecoration,
+			"%in = OpVariable %ii4 Input\n" + outVariable, intInput + "OpStore %o %fv\n"), {RGBA_F}, {RGBA_F});
+		c.options.vs = c.reference.vs = uintColorVS;
+		c.retries = 0;
+		c.valid = true;
+	}
+	{
+		Case& c = add("uint vertex output to an int input, and a missing one", fragment('f', "%in %m %o", uintInput + "OpDecorate %m Location 10\n" + outDecoration,
+			"%in = OpVariable %ii4 Input\n%m = OpVariable %if4 Input\n" + outVariable, intInput + "%mv = OpLoad %f4 %m\n%s = OpFAdd %f4 %fv %mv\nOpStore %o %s\n"),
+			{RGBA_F}, {RGBA_F});
+		c.options.vs = uintColorVS;
+		c.reference.vs = vertex("%o %z", outDecoration + "OpDecorate %z Location 10\n", "%o = OpVariable %ou4 Output\n%zero = OpConstantNull %f4\n%z = OpVariable %of4 Output %zero\n",
+			"%hu = OpBitcast %u4 %half\nOpStore %o %hu\n");
+	}
 	{
 		Case& c = reject("vertex output with another type and vector length", fragment('f', "%in %o", uintInput + outDecoration, "%in = OpVariable %iu2 Input\n" + outVariable,
 			"%iv = OpLoad %u2 %in\n%ix = OpCompositeExtract %u %iv 0\n%fx = OpConvertUToF %f %ix\n%fv = OpCompositeConstruct %f4 %fx %fx %fx %fx\nOpStore %o %fv\n"), {RGBA8});
@@ -858,6 +902,10 @@ static void checkCase(const Case& c, bool off) {
 	VkPipeline pipeline, reference;
 	int n, refN;
 	VkResult result = create(c.options, &pipeline, &n);
+	if (off && c.valid) {
+		check(c.name + ": created with the switch off", result == VK_SUCCESS && pipeline && n == 0);
+		return;
+	}
 	if (off || !c.fixable) {
 		check(c.name + (off ? ": fails with the switch off" : ": fails as in the base"), result != VK_SUCCESS && !pipeline && n == (off ? 0 : c.retries));
 		return;

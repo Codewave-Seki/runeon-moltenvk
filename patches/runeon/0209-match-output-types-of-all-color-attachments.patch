@@ -29,7 +29,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 7 insertions(+), 5 deletions(-)
 
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
-index 96086d39..b3ff473f 100644
+index 59fd5030..acc09cbb 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
 @@ -1066,7 +1066,7 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
@@ -37,7 +37,7 @@ index 96086d39..b3ff473f 100644
  // shader whose outputs have the type of their attachment and keep the bits of the values. The format of the attachment stays.
  // Returns whether the descriptor was changed. MVK_FIX_COLOR_ATTACHMENT_TYPES=0 disables it.
 -// ponytail: only attachments with 32-bit components, and not dual-source blending. Others fail to compile as before.
-+// ponytail: not dual-source blending, which fails to compile as before.
++// ponytail: not dual-source blending or 16-bit outputs, which fail to compile as before.
  bool MVKGraphicsPipeline::matchFragmentOutputTypes(MTLRenderPipelineDescriptor* plDesc,
  												   const SPIRVToMSLConversionConfiguration& shaderConfig,
  												   const VkPipelineShaderStageCreateInfo* pFragmentSS,

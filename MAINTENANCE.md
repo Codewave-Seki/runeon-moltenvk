@@ -37,7 +37,7 @@ Each is read once per process, and each restores the base behaviour of its patch
 | `MVK_CONFIG_LINEAR_TILING_FALLBACK` | `1` | `0`: `vkCreateImage` fails with `VK_ERROR_FEATURE_NOT_PRESENT` for a linear-tiled 3D, mipmapped or array image. Upstream proposes this name with default `0`; the default is the downstream change | `0109` |
 | `MVK_FIX_MISSING_VERTEX_ATTRIBUTES` | `1` | `0`: a pipeline fails to compile if the vertex shader reads an attribute that it does not describe; there is no setting for the zeros that `0110` alone reads | `0110`, `0113` |
 | `MVK_FIX_COLOR_ATTACHMENT_TYPES` | `1` | `0`: a pipeline fails to compile if a fragment output does not match the type of its color attachment | `0204`, `0209` |
-| `MVK_FIX_MISSING_VERTEX_OUTPUTS` | `1` | `0`: a pipeline fails to compile if the fragment shader reads an input that the vertex shader does not write, or writes with another type | `0112`, `0114` |
+| `MVK_FIX_MISSING_VERTEX_OUTPUTS` | `1` | `0`: a pipeline fails to compile if the fragment shader reads an input that the vertex shader does not write, or writes as float against an integer | `0112`, `0114` |
 | `MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM` | `3` | `0`: retained MSL is not compressed, as in the base. The name and the other values are upstream's; the default is the downstream change | `0202` |
 
 Documented exceptions to one switch per behaviour change:
