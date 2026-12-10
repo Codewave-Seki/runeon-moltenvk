@@ -13,7 +13,7 @@ This repository carries a patch series on a pinned MoltenVK commit. What may ent
 | [PIPELINE-CACHE-COMPILE-ON-FIRST-USE-20261129](docs/upstream-reviews.md#pipeline-cache-compile-on-first-use-20261129) | Runeon fix: shader libraries read from pipeline cache data compile when a pipeline first uses them | `1.4.2-patched.4` |
 | [PIPELINE-CACHE-IDENTITY-20261130](docs/upstream-reviews.md#pipeline-cache-identity-20261130) | Runeon fix: a fixed cache-compatibility identifier in `pipelineCacheUUID` instead of the Git revision | `1.4.2-patched.5` |
 | [PIPELINE-CACHE-PARALLEL-FIRST-USE-20261130](docs/upstream-reviews.md#pipeline-cache-parallel-first-use-20261130) | Runeon fix: shader libraries read from pipeline cache data compile outside the cache lock, so different ones compile at the same time | `1.4.2-patched.6` |
-| [PIPELINE-INTERFACE-PARITY-20261210](docs/upstream-reviews.md#pipeline-interface-parity-20261210) | Undescribed vertex attributes read a vertex buffer as in the source fork; more fragment output and vertex output types repaired; skipped null-pipeline commands logged | `1.4.2-patched.8` |
+| [PIPELINE-INTERFACE-PARITY-20261210](docs/upstream-reviews.md#pipeline-interface-parity-20261210) | Undescribed vertex attributes read a vertex buffer as in the source fork, when a launcher turns it on; more fragment output and vertex output types repaired; skipped null-pipeline commands logged | `1.4.2-patched.8` |
 
 ## Gates for entering a patch set
 
@@ -35,7 +35,8 @@ Each is read once per process, and each restores the base behaviour of its patch
 | `MVK_PERF_ICOUNT_MAX_DRAWS` | `256` | Initial cap on Metal draws per indirect-count command with a `maxDrawCount` above 1024. `0`, a negative value or an unparsable one disables the cap and its counter. Each raise logs one MoltenVK warning | `0107` |
 | `MVK_PERF_HOIST_INDIRECT_COUNT` | `1` | `0`: every indirect-count draw converts in place, restarting the render pass | `0108` |
 | `MVK_CONFIG_LINEAR_TILING_FALLBACK` | `1` | `0`: `vkCreateImage` fails with `VK_ERROR_FEATURE_NOT_PRESENT` for a linear-tiled 3D, mipmapped or array image. Upstream proposes this name with default `0`; the default is the downstream change | `0109` |
-| `MVK_FIX_MISSING_VERTEX_ATTRIBUTES` | `1` | `0`: a pipeline fails to compile if the vertex shader reads an attribute that it does not describe; there is no setting for the zeros that `0110` alone reads | `0110`, `0113` |
+| `MVK_FIX_MISSING_VERTEX_ATTRIBUTES` | `1` | `0`: a pipeline fails to compile if the vertex shader reads an attribute that it does not describe, whatever `MVK_MISSING_VERTEX_ATTRIBUTES_FROM_BUFFER` says | `0110`, `0113` |
+| `MVK_MISSING_VERTEX_ATTRIBUTES_FROM_BUFFER` | `0` | `1`: such an attribute reads the first 4 bytes of each vertex of a vertex buffer that has a described attribute of at least 4 bytes at offset 0, instead of the zeros of `0110` | `0113` |
 | `MVK_FIX_COLOR_ATTACHMENT_TYPES` | `1` | `0`: a pipeline fails to compile if a fragment output does not match the type of its color attachment | `0204`, `0209` |
 | `MVK_FIX_MISSING_VERTEX_OUTPUTS` | `1` | `0`: a pipeline fails to compile if the fragment shader reads an input that the vertex shader does not write, or writes as float against an integer | `0112`, `0114` |
 | `MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM` | `3` | `0`: retained MSL is not compressed, as in the base. The name and the other values are upstream's; the default is the downstream change | `0202` |
@@ -50,6 +51,10 @@ Documented exceptions to one switch per behaviour change:
 - `0206` has no switch: to isolate the change, build without the patch.
 - `0207` has no switch: to isolate the change, build without the patch.
 - `0210` has no switch: it only logs, at most once for each of six commands.
+
+Documented exceptions to changes on by default (`CLAUDE.md` §4):
+
+- `0113` is off by default: the public forks that read a vertex buffer for undescribed attributes ship it for Detroit: Become Human only, or behind a setting of that game, so a launcher turns it on only for a program it has decided needs it. Off, every pipeline is as with `1.4.2-patched.6`. The maintainer approved this exception on 2026-12-10.
 
 Documented exceptions to a local reproduction (`CLAUDE.md` §4):
 
@@ -84,7 +89,7 @@ The current value, `0x5BA049B7`, is the revision word that `1.4.2-patched.3` wro
 - `0204` keep: a corrected fragment shader is a new module with its own key and MSL, added beside the original entries, which do not change. Reading data saved without `0204` makes the corrected pipeline convert once. It entered with `1.4.2-patched.3`, which the value covers either way.
 - `0205` keep: compile timing, the lock, feedback bits and merge copies. The writer is unchanged; cache data written by `1.4.2-patched.3` and `1.4.2-patched.4` for the probe differs only in the identifier.
 - `0207` keep: only which lock a stored library and a specialization variant compile under, and an atomic configuration result; nothing written, keyed or converted changes. Cache data written for the probe by `1.4.2-patched.5` and `1.4.2-patched.6` is the same bytes, with and without compression, and `1.4.2-patched.6` reads the data of `1.4.2-patched.5` without a conversion.
-- `0113` keep: only the Metal vertex descriptor of a pipeline, which is not in cache data; the shader conversion and its key do not change.
+- `0113` keep: only the Metal vertex descriptor of a pipeline, which is not in cache data; the shader conversion and its key do not change, with `MVK_MISSING_VERTEX_ATTRIBUTES_FROM_BUFFER` set or not, so cache data written with one setting is right for the other.
 - `0209` and `0114` keep: they act only on pipelines that Metal rejects, with copies of a shader that are new modules with their own keys, as `0204` and `0112`. A copy that `0204` or `0112` already made is the same code, so the same key. Cache data written for the probe by `1.4.2-patched.6` and `1.4.2-patched.8` is the same bytes, with and without compression; the cache data of every probe pipeline that `1.4.2-patched.6` creates, each in a cache of its own, is the same bytes; `1.4.2-patched.8` reads the data of `1.4.2-patched.6` without a conversion.
 - `0210` keep: log messages only.
 

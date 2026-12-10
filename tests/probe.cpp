@@ -665,6 +665,12 @@ static VkRenderPass createRenderPass(VkFormat first) {
 	return renderPass;
 }
 
+// 0113 reads a vertex buffer for undescribed attributes only with this variable set to a nonzero number, as MoltenVK reads it.
+static bool attributesFromBuffer() {
+	const char* value = getenv("MVK_MISSING_VERTEX_ATTRIBUTES_FROM_BUFFER");
+	return value && atoi(value) != 0;
+}
+
 static vector<Case> cases() {
 	vector<Case> result;
 	auto add = [&](const string& name, const string& fs, vector<VkFormat> formats, vector<VkFormat> referenceFormats, const string& referenceFS = "") -> Case& {
@@ -785,11 +791,21 @@ static vector<Case> cases() {
 
 	// Vertex attributes (0110) and vertex outputs (0112)
 	// The bytes 00 00 80 3e of 0.25, as unsigned or signed bytes, which the same shader reads where the pipeline describes them so.
+	// That is 0113, only with MVK_MISSING_VERTEX_ATTRIBUTES_FROM_BUFFER=1. Without it the attributes read the zeros of 0110,
+	// so the reference is a shader that does not read them.
+	const bool fromBuffer = attributesFromBuffer();
+	auto zeros = [&](Case& c, const string& vs) {
+		if ( !fromBuffer ) {
+			c.reference.vs = vs;
+			c.reference.moreAttributes = c.options.moreAttributes;
+		}
+	};
 	{
 		Case& c = add("missing vertex attribute", colorFS, {RGBA_F}, {RGBA_F});
 		c.options.vs = c.reference.vs = missingAttributeVS;
 		c.options.attribute = c.reference.attribute = true;
 		c.reference.moreAttributes = {{3, 0, VK_FORMAT_R8G8B8A8_USCALED, 0}};
+		zeros(c, readAttributeVS);
 		c.retries = 0;
 	}
 	{
@@ -797,12 +813,16 @@ static vector<Case> cases() {
 		c.options.vs = c.reference.vs = missingAttributesVS;
 		c.options.attribute = c.reference.attribute = true;
 		c.reference.moreAttributes = {{3, 0, VK_FORMAT_R8G8B8A8_UINT, 0}, {4, 0, VK_FORMAT_R8G8B8A8_SINT, 0}};
+		zeros(c, readAttributeVS);
 		c.retries = 0;
 	}
 	// Binding 1 has the lower Metal index; its 0.75 has the bytes 00 00 40 3f. A buffer counts only with 4 bytes at offset 0.
 	const string twoBufferVS = vertex("%a %b %m %o", "OpDecorate %a Location 0\nOpDecorate %b Location 1\nOpDecorate %m Location 3\n" + outDecoration,
 		"%a = OpVariable %if4 Input\n%b = OpVariable %if4 Input\n%m = OpVariable %if4 Input\n%o = OpVariable %of4 Output\n",
 		"%av = OpLoad %f4 %a\n%bv = OpLoad %f4 %b\n%mv = OpLoad %f4 %m\n%s1 = OpFAdd %f4 %av %bv\n%s2 = OpFAdd %f4 %s1 %mv\nOpStore %o %s2\n");
+	const string twoBufferReadVS = vertex("%a %b %o", "OpDecorate %a Location 0\nOpDecorate %b Location 1\n" + outDecoration,
+		"%a = OpVariable %if4 Input\n%b = OpVariable %if4 Input\n%o = OpVariable %of4 Output\n",
+		"%av = OpLoad %f4 %a\n%bv = OpLoad %f4 %b\n%s1 = OpFAdd %f4 %av %bv\nOpStore %o %s1\n");
 	for (VkFormat second : {VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8_UNORM}) {
 		bool full = second == VK_FORMAT_R32G32B32A32_SFLOAT;
 		Case& c = add(string("missing vertex attribute, two vertex buffers, the second with ") + (full ? "4 bytes" : "2 bytes") + " at offset 0", colorFS, {RGBA_F}, {RGBA_F});
@@ -811,6 +831,7 @@ static vector<Case> cases() {
 		c.options.bindings = c.reference.bindings = 2;
 		c.options.moreAttributes = {{1, 1, second, 0}};
 		c.reference.moreAttributes = {{1, 1, second, 0}, {3, full ? 1u : 0u, VK_FORMAT_R8G8B8A8_USCALED, 0}};
+		zeros(c, twoBufferReadVS);
 		c.retries = 0;
 	}
 	{
@@ -847,6 +868,7 @@ static vector<Case> cases() {
 		c.options.vs = c.reference.vs = missingAttributeVS;
 		c.options.attribute = c.reference.attribute = true;
 		c.reference.moreAttributes = {{3, 0, VK_FORMAT_R8G8B8A8_USCALED, 0}};
+		zeros(c, readAttributeVS);
 		c.retries = 2;
 	}
 	// The fragment shader reads location 0 as uint4, which the vertex shader writes as the float4 0.5, 0.5, 0.5, 1.
@@ -1417,6 +1439,8 @@ static void checkNullPipelines() {
 }
 
 static void checkAlternatingDraws() {
+	// With a described attribute, the missing one reads its bytes only with 0113 on; with the zeros of 0110 both draw alike.
+	const bool fromBuffer = attributesFromBuffer();
 	for (bool attribute : {true, false}) {
 		Options o;
 		o.vs = attribute ? readAttributeVS : colorVS;
@@ -1428,8 +1452,8 @@ static void checkAlternatingDraws() {
 		o.vs = missingAttributeVS;
 		createPipeline(o, &corrected);
 		auto first = render({valid}, o), second = render({corrected}, o);
-		check(string("missing vertex attribute, in turn with a valid pipeline, ") + (attribute ? "from the vertex buffer" : "zero"),
-			  corrected && first != second && render({valid, corrected, valid, corrected}, o, Draws::All) == second &&
+		check(string("missing vertex attribute, in turn with a valid pipeline, ") + (!attribute ? "zero" : fromBuffer ? "from the vertex buffer" : "zero beside a vertex buffer"),
+			  corrected && (first != second) == (!attribute || fromBuffer) && render({valid, corrected, valid, corrected}, o, Draws::All) == second &&
 			  render({corrected, valid, corrected, valid}, o, Draws::All) == first);
 	}
 }
