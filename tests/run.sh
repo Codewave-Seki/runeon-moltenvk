@@ -49,6 +49,7 @@ for arch in arm64 x86_64; do
   run "draws, API validation" MTL_DEBUG_LAYER=1 "$probe" "$dylib" draw
   run "draws, API and shader validation" MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1 "$probe" "$dylib" draw
   run "draws, attributes from a vertex buffer, API and shader validation" MVK_MISSING_VERTEX_ATTRIBUTES_FROM_BUFFER=1 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1 "$probe" "$dylib" draw
+  run "draws, vertex buffer variable not 1" MVK_MISSING_VERTEX_ATTRIBUTES_FROM_BUFFER=2 "$probe" "$dylib" draw
   run "null pipelines, API validation" MTL_DEBUG_LAYER=1 "$probe" "$dylib" null
   # MVK_FIX_MISSING_VERTEX_ATTRIBUTES=0 also turns off the vertex buffer reads that the other variable turns on.
   run "switches off" MVK_FIX_COLOR_ATTACHMENT_TYPES=0 MVK_FIX_MISSING_VERTEX_ATTRIBUTES=0 MVK_FIX_MISSING_VERTEX_OUTPUTS=0 MVK_MISSING_VERTEX_ATTRIBUTES_FROM_BUFFER=1 "$probe" "$dylib" off

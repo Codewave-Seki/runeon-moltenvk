@@ -665,10 +665,10 @@ static VkRenderPass createRenderPass(VkFormat first) {
 	return renderPass;
 }
 
-// 0113 reads a vertex buffer for undescribed attributes only with this variable set to a nonzero number, as MoltenVK reads it.
+// 0113 reads a vertex buffer for undescribed attributes only with this variable set to 1, as MoltenVK reads it.
 static bool attributesFromBuffer() {
 	const char* value = getenv("MVK_MISSING_VERTEX_ATTRIBUTES_FROM_BUFFER");
-	return value && atoi(value) != 0;
+	return value && atoi(value) == 1;
 }
 
 static vector<Case> cases() {

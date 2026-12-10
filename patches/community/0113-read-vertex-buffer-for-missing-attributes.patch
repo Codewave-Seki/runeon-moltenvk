@@ -31,7 +31,8 @@ would reject the pipeline. The shader conversion and the shader caches
 are unchanged.
 
 The buffer is read only with MVK_MISSING_VERTEX_ATTRIBUTES_FROM_BUFFER=1,
-which is read once per process and is 0 by default. The public forks
+which is read once per process and is 0 by default; any other value
+keeps the zeros. The public forks
 that do this ship it for Detroit: Become Human only, or behind a
 setting of that game, so a launcher turns it on for a program it has
 decided needs it. Without it every pipeline is the same as with 0110
@@ -78,7 +79,7 @@ index a724c869..c6d2d628 100644
 +	// vertex, whatever the stride, so the read stays in the buffer. Without one, the zeros stay.
 +	// Off by default: the forks that do this ship it for one game only. Off, every pipeline is as with 0110 alone.
 +	// ponytail: packed formats such as A2B10G10R10 do not count as 4 bytes; such a pipeline reads zeros.
-+	static const bool fromBuffer = mvkGetEnvVarNumber("MVK_MISSING_VERTEX_ATTRIBUTES_FROM_BUFFER", 0) != 0;
++	static const bool fromBuffer = mvkGetEnvVarNumber("MVK_MISSING_VERTEX_ATTRIBUTES_FROM_BUFFER", 0) == 1;
 +	uint32_t vtxBuffIdx = kMVKMaxBufferCount;
 +	if (fromBuffer) {
 +		for (MTLVertexAttribute* va in plDesc.vertexFunction.vertexAttributes) {
