@@ -15,7 +15,7 @@ This repository holds a pinned MoltenVK baseline plus an ordered patch series, m
 
 Everything here is public: patched-MoltenVK content only, no private information. Write every commit, patch, manifest entry and document in English, for an outside reader. A game may be named in a rationale, with public URLs; code never matches a game name, AppID or executable name.
 
-- Do not mention closed-source product internals: release channels (such as Dev, Production or staging), runtime seed IDs or dates, App versions or build numbers, catalog, recipe or capability names, internal task numbers, private repository paths or source files, internal documents, accounts, services or credentials. Describe a change only by technical facts: what it changes, why (Windows, upstream or Vulkan/Metal behaviour) and how it was tested; "a launcher" or "the maintainer's tests" is enough.
+- Do not mention closed-source product internals: release channels (such as Dev, Production or staging), runtime seed IDs or dates, App versions or build numbers, catalog, recipe or capability names, internal task numbers, private repository paths or source files, internal documents, accounts, services or credentials, or who approved or decided a change and when. Describe a change only by technical facts: what it changes, why (Windows, upstream or Vulkan/Metal behaviour) and how it was tested; "a launcher" or "the maintainer's tests" is enough.
 - Before committing, check the staged text: `git diff --cached -U0 | grep -n -w -E 'Dev|Production|staging|catalog|recipe|T[0-9]{3,4}'` and `grep -n -E '[0-9]+\.[0-9]+ \([0-9]+\)'`. Fix every hit that is a product internal.
 
 ## 2. Layout

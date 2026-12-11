@@ -54,11 +54,11 @@ Documented exceptions to one switch per behaviour change:
 
 Documented exceptions to changes on by default (`CLAUDE.md` §4):
 
-- `0113` is off by default: the public forks that read a vertex buffer for undescribed attributes ship it for Detroit: Become Human only, or behind a setting of that game, so a launcher turns it on only for a program it has decided needs it. Off, every pipeline is as with `0110` alone. The maintainer approved this exception on 2026-12-10.
+- `0113` is off by default: the public forks that read a vertex buffer for undescribed attributes ship it for Detroit: Become Human only, or behind a setting of that game, so a launcher turns it on only for a program it has decided needs it. Off, every pipeline is as with `0110` alone.
 
 Documented exceptions to a local reproduction (`CLAUDE.md` §4):
 
-- `0113` was adopted without a local reproduction of the picture defect that it is meant to avoid. The maintainer approved this on 2026-12-10; the reasons are in [the review record](docs/upstream-reviews.md#pipeline-interface-parity-20261210).
+- `0113` was adopted without a local reproduction of the picture defect that it is meant to avoid. The reasons are in [the review record](docs/upstream-reviews.md#pipeline-interface-parity-20261210).
 
 ## Patch notes
 
