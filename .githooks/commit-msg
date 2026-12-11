@@ -1,8 +1,22 @@
 #!/usr/bin/env bash
-# Rejects commit messages containing Chinese or Japanese text. Enable with:
+# Rejects commit messages containing Chinese or Japanese text, release
+# channels, internal task numbers or App build numbers. Enable with:
 #   git config core.hooksPath .githooks
 set -euo pipefail
 if grep -v '^#' "$1" | perl -CSD -ne '$found ||= /\p{Han}|\p{Hiragana}|\p{Katakana}/; END { exit($found ? 0 : 1) }'; then
   printf 'error: commit messages in this repository are written in English\n' >&2
+  exit 1
+fi
+msg="$(grep -v '^#' "$1" || true)"
+if printf '%s\n' "$msg" | grep -q -w -E 'Dev|Production'; then
+  printf 'error: commit messages must not name release channels (Dev, Production)\n' >&2
+  exit 1
+fi
+if printf '%s\n' "$msg" | grep -q -E '\bT[0-9]{3,4}\b'; then
+  printf 'error: commit messages must not contain internal task numbers (T123)\n' >&2
+  exit 1
+fi
+if printf '%s\n' "$msg" | grep -q -E '\b[0-9]+\.[0-9]+ \([0-9]+\)'; then
+  printf 'error: commit messages must not contain App build numbers such as 1.17 (53)\n' >&2
   exit 1
 fi
